@@ -530,6 +530,7 @@ def _repair_overlapping_clause_blocks(
             moved_block = list(block[1:])
             anchor_lg = line_group[anchor_ci]
             tear_line = [ci for ci in moved_block if line_group[ci] == anchor_lg]
+            swapped_to_late_anchor = False
             if tear_line:
                 # 撕裂: 以同行中时间最靠后的子句为锚
                 torn_sorted = sorted(tear_line, key=lambda c: _clause_summary(res_map.get(c, []))["st"])
@@ -538,6 +539,7 @@ def _repair_overlapping_clause_blocks(
                 if late_inf["st"] > anchor_inf["st"]:
                     # 交换: late 成为锚, 其余(含原锚)都是被搬对象
                     anchor_ci, anchor_inf = late_ci, late_inf
+                    swapped_to_late_anchor = True
                     moved_block = [c for c in block if c != late_ci]
                     # 只搬比锚早的子句; 比锚晚的(位置可能正确)保持
                     moved_block = [
@@ -549,7 +551,7 @@ def _repair_overlapping_clause_blocks(
             # 扫描代表句选择: 撕裂块用"时间距锚最远的子句"(它是被吸走的),
             # 不能用音素最多的 —— 音素最多者可能恰是位置已正确的后半句
             # (05 轨 ci58 n=20 位置已对, 真正被吸走的是音素少的 ci56)。
-            is_tear_block = bool(tear_line)
+            is_tear_block = swapped_to_late_anchor
             head_ci = None
             head_inf = None
             if is_tear_block:
@@ -575,22 +577,29 @@ def _repair_overlapping_clause_blocks(
                 # 短句音素太少, 峰值扫描不可靠
                 continue
 
-            # 窗口: 锚句结束 ~ 块后第一个未跳过句开始(各留 pad)
-            anchor_pos = semantic.index(anchor_ci)
-            next_anchor_st = total_dur
-            tail_ci = block[-1]
-            tail_pos = semantic.index(tail_ci)
-            for fwd in range(tail_pos + 1, len(semantic)):
-                ninf = _clause_summary(res_map.get(semantic[fwd], []))
-                if not ninf["skipped"]:
-                    next_anchor_st = ninf["st"]
-                    break
-            lo = max(0.0, anchor_inf["st"] - 2.0)
-            hi = min(total_dur, next_anchor_st + scan_pad_sec)
-            if hi - lo < min_move_sec * 2:
-                continue
-
             cur_start = head_inf["st"]
+            if is_tear_block:
+                # 撕裂块: moved_block 在台本上严格早于 anchor_ci,
+                # 搜索窗右界必须严格截断在 anchor_inf["st"], 绝不允许越过后锚制造链内倒挂
+                lo = max(0.0, cur_start)
+                hi = min(total_dur, anchor_inf["st"])
+                if hi - lo < min_move_sec:
+                    continue
+            else:
+                # 倒挂块: 锚句结束 ~ 块后第一个未跳过句开始(各留 pad)
+                next_anchor_st = total_dur
+                tail_ci = block[-1]
+                tail_pos = semantic.index(tail_ci)
+                for fwd in range(tail_pos + 1, len(semantic)):
+                    ninf = _clause_summary(res_map.get(semantic[fwd], []))
+                    if not ninf["skipped"]:
+                        next_anchor_st = ninf["st"]
+                        break
+                lo = max(0.0, anchor_inf["st"] - 2.0)
+                hi = min(total_dur, next_anchor_st + scan_pad_sec)
+                if hi - lo < min_move_sec * 2:
+                    continue
+
             cand = _slide_window_peak(ids, em_np, lo, hi)
             if cand is None:
                 continue
@@ -613,6 +622,13 @@ def _repair_overlapping_clause_blocks(
             log_reason = f"峰值增益 {gain:+.2f}"
 
             shift = best_t - head_inf["st"]
+            if is_tear_block:
+                max_moved_en = max(
+                    (_clause_summary(res_map.get(c, []))["en"] for c in moved_block),
+                    default=head_inf["en"],
+                )
+                if max_moved_en + shift > anchor_inf["st"] + 0.15:
+                    continue
             for ci in moved_block:
                 cl_res = res_map.get(ci)
                 if not cl_res:

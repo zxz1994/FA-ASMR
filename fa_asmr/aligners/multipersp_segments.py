@@ -19,14 +19,183 @@ from fa_asmr.aligners.multipersp_acoustic import (
     _unmasked_clause_mean_score,
     slice_ctc_verify_clause,
 )
+from fa_asmr.aligners.multipersp_dt import (
+    batch_utterance_local_dt_z_fft,
+    eval_dt_curve,
+)
 from fa_asmr.aligners.multispeaker_acoustic import (
     _align_subset_clauses,
     _clause_summary,
 )
 
 # ══════════════════════════════════════════════════════════════════════════
-#  2. 按角色场景分块与绝对清晰度主视角判定 (Segment & Assign Home)
+#  1.5 单侧 UNSYNCED 独有剪辑段识别 (Unilateral Exclusive-Cut Detection)
 # ══════════════════════════════════════════════════════════════════════════
+
+def _detect_unilateral_unsynced_clauses(
+    c_list: Sequence[int],
+    probe_tgt_spk: Dict[int, List[Dict[str, Any]]],
+    probe_oth_spk: Dict[int, List[Dict[str, Any]]],
+    other_side: str,
+    sim_segs: Sequence[Dict[str, Any]],
+    tokens_all: Sequence[Sequence[str]],
+    onos_all: Sequence[int],
+    min_anchor_run: int = 4,
+) -> List[int]:
+    """检测明确属于对侧 UNSYNCED 独有剪辑区间的连续台词块（本侧物理上被剪掉的内容）。
+
+    当对侧存在未落入任何 Step 1 `sim_segs` 的独有剪辑段、且该段内台词在对侧清晰对齐
+    而本侧对齐失败/低分时，首轮全量单调探针会被迫把这些不存在的台词强塞进本侧时间轴，
+    进而把后续真实台词整体挤偏数十秒。返回需在本侧干净重探针时剔除的 clause 索引列表。
+    """
+    n_c = len(c_list)
+    if not sim_segs or n_c < min_anchor_run:
+        return []
+
+    st_key, en_key = ("B_st", "B_en") if other_side == "B" else ("A_st", "A_en")
+    oth_segs = [(float(s[st_key]), float(s[en_key])) for s in sim_segs]
+
+    def _in_synced(t_sec: float) -> bool:
+        return any(st <= t_sec <= en for st, en in oth_segs)
+
+    anchor_k = np.zeros(n_c, dtype=bool)
+    unsynced_oth = np.zeros(n_c, dtype=bool)
+
+    for k, ci in enumerate(c_list):
+        io = _clause_summary(probe_oth_spk[ci])
+        if io["skipped"] or io["dur"] <= 0.05:
+            continue
+        t_oth = 0.5 * (float(io["st"]) + float(io["en"]))
+        if _in_synced(t_oth):
+            continue
+        unsynced_oth[k] = True
+        if onos_all[ci] != 0 or len(tokens_all[ci]) < 2:
+            continue
+        if float(io["score"]) < -3.15:
+            continue
+        it = _clause_summary(probe_tgt_spk[ci])
+        if (
+            it["skipped"]
+            or float(it["score"]) <= -3.45
+            or (float(io["score"]) - float(it["score"])) >= 1.20
+        ):
+            anchor_k[k] = True
+
+    # 聚类连续的对侧独有锚点（允许中间夹杂少量拟声/短弱句）
+    runs: List[List[int]] = []
+    for k in range(n_c):
+        if not anchor_k[k]:
+            continue
+        if runs:
+            pk = runs[-1][-1]
+            non_anch_sem = sum(
+                1 for j in range(pk + 1, k)
+                if onos_all[c_list[j]] == 0 and len(tokens_all[c_list[j]]) >= 2 and not anchor_k[j]
+            )
+            if (k - pk) <= 8 and non_anch_sem <= 2:
+                runs[-1].append(k)
+                continue
+        runs.append([k])
+
+    excl_mask = np.zeros(n_c, dtype=bool)
+    for run in runs:
+        if len(run) < min_anchor_run:
+            continue
+        ks, ke = run[0], run[-1]
+        # 向块两侧轻微扩展覆盖紧邻的同区 UNSYNCED 拟声/过渡句
+        while ks > 0 and unsynced_oth[ks - 1]:
+            ks -= 1
+        while ke + 1 < n_c and unsynced_oth[ke + 1]:
+            ke += 1
+        excl_mask[ks : ke + 1] = True
+
+    # 紧邻连续尾缀延伸：对侧仍在同一连续独白中（间距 <= 5.0s）但偶发落入另一声优同步段边界、
+    # 且本侧对齐失败（score <= -3.85 或 skipped）且 (t_A, t_B) 与覆盖段 dt_AB 矛盾的尾句一并归入独有段
+    if np.any(excl_mask):
+        def _can_extend(k_idx: int, ref_k: int) -> bool:
+            ci = c_list[k_idx]
+            io = _clause_summary(probe_oth_spk[ci])
+            if io["skipped"] or io["dur"] <= 0.03:
+                return False
+            iref = _clause_summary(probe_oth_spk[c_list[ref_k]])
+            if iref["skipped"]:
+                return False
+            gap_o = max(0.0, float(io["st"]) - float(iref["en"]), float(iref["st"]) - float(io["en"]))
+            if gap_o > 5.0:
+                return False
+            it = _clause_summary(probe_tgt_spk[ci])
+            if not it["skipped"] and float(it["score"]) > -3.85:
+                return False
+            t_o = 0.5 * (float(io["st"]) + float(io["en"]))
+            if not it["skipped"]:
+                t_t = 0.5 * (float(it["st"]) + float(it["en"]))
+                dt_ab = (t_t - t_o) if other_side == "B" else (t_o - t_t)
+                for s in sim_segs:
+                    if float(s[st_key]) - 2.0 <= t_o <= float(s[en_key]) + 2.0:
+                        if abs(dt_ab - float(s["dt_AB"])) <= 4.0:
+                            return False
+            return True
+
+        changed = True
+        while changed:
+            changed = False
+            for k in range(n_c):
+                if excl_mask[k]:
+                    if k + 1 < n_c and not excl_mask[k + 1] and _can_extend(k + 1, k):
+                        excl_mask[k + 1] = True
+                        changed = True
+                    if k - 1 >= 0 and not excl_mask[k - 1] and _can_extend(k - 1, k):
+                        excl_mask[k - 1] = True
+                        changed = True
+
+    return [int(c_list[k]) for k in range(n_c) if excl_mask[k]]
+
+
+# ══════════════════════════════════════════════════════════════════════════
+#  2. 解耦单侧 2 状态 HMM 主视角判定 (Decoupled Per-Side KEEP/BORROW HMM)
+# ══════════════════════════════════════════════════════════════════════════
+
+def _viterbi_2state_keep_borrow(
+    ev_borrow: np.ndarray,
+    switch_pen: float = 8.0,
+) -> List[bool]:
+    """对单条视角独立解码 2 状态 Viterbi 路径：False = KEEP_OWN，True = BORROW_OTHER。
+
+    - ev_borrow[k] > 0 支持向对侧借轴（本侧劣化/抢音/被剪），< 0 支持保留本侧直跑；
+    - 相等时偏向 KEEP_OWN（c00 >= c10），避免无证据弱区段被邻近反向小岛劫持。
+    """
+    n = len(ev_borrow)
+    if n == 0:
+        return []
+    dp = np.zeros((n, 2), dtype=np.float64)
+    bp = np.zeros((n, 2), dtype=np.int32)
+    dp[0, 0] = -0.5 * float(ev_borrow[0])
+    dp[0, 1] = +0.5 * float(ev_borrow[0])
+    for k in range(1, n):
+        e0 = -0.5 * float(ev_borrow[k])
+        e1 = +0.5 * float(ev_borrow[k])
+        # 转移到 KEEP (0)
+        c00 = dp[k - 1, 0]
+        c10 = dp[k - 1, 1] - switch_pen
+        if c00 >= c10:
+            dp[k, 0], bp[k, 0] = c00 + e0, 0
+        else:
+            dp[k, 0], bp[k, 0] = c10 + e0, 1
+        # 转移到 BORROW (1)
+        c11 = dp[k - 1, 1]
+        c01 = dp[k - 1, 0] - switch_pen
+        if c11 >= c01:
+            dp[k, 1], bp[k, 1] = c11 + e1, 1
+        else:
+            dp[k, 1], bp[k, 1] = c01 + e1, 0
+    out = [False] * n
+    cur = 1 if dp[-1, 1] > dp[-1, 0] else 0
+    out[-1] = bool(cur)
+    for k in range(n - 2, -1, -1):
+        cur = int(bp[k + 1, cur])
+        out[k] = bool(cur)
+    return out
+
 
 def segment_and_assign_home(
     spk: str,
@@ -43,276 +212,223 @@ def segment_and_assign_home(
     coop_A_np: np.ndarray,
     coop_B_np: np.ndarray,
     sim_segs: Sequence[Dict[str, Any]],
+    all_probe_A: Optional[Dict[str, Dict[int, List[Dict[str, Any]]]]] = None,
+    all_probe_B: Optional[Dict[str, Dict[int, List[Dict[str, Any]]]]] = None,
+    adv_A_np: Optional[np.ndarray] = None,
+    adv_B_np: Optional[np.ndarray] = None,
+    blank_id: int = 0,
+    excl_A: Optional[Sequence[int]] = None,
+    excl_B: Optional[Sequence[int]] = None,
+    switch_pen: float = 8.0,
 ) -> Tuple[List[Optional[str]], List[Dict[str, Any]]]:
-    """切分 SHARED 平台、持续主导权翻转与 SimSeg 场景转折点，并通过绝对阈值判定主视角。"""
+    """用解耦双侧 2 状态 HMM 判定每句归属（A / B / SHARED），杜绝非同步场景强行二选一误杀主场。
+
+    - A、B 两侧各自独立判定 KEEP_OWN vs BORROW_OTHER：
+      1) 只要本侧清晰且未抢占他人近麦语音，即使停顿剪辑不同步（not sync_ok）也强保 KEEP_OWN；
+      2) 仅当本侧自身劣化、被抢音或属 Step 1.5 确认的对侧独有剪辑，且对侧可靠时，才切 BORROW_OTHER；
+    - 两侧结果合成：(KEEP_A, KEEP_B) -> SHARED，(KEEP_A, BORROW_A) -> A，(BORROW_B, KEEP_B) -> B。
+    """
     n_c = len(c_list)
     if n_c == 0:
         return [], []
-    dur_A, dur_B = coop_A_np.shape[0] * FRAME_SEC, coop_B_np.shape[0] * FRAME_SEC
 
-    sc_a = np.full(n_c, np.nan, dtype=np.float32)
-    sc_b = np.full(n_c, np.nan, dtype=np.float32)
-    ta = np.full(n_c, np.nan, dtype=np.float32)
-    tb = np.full(n_c, np.nan, dtype=np.float32)
-    sta = np.full(n_c, np.nan, dtype=np.float32)
-    ena = np.full(n_c, np.nan, dtype=np.float32)
-    stb = np.full(n_c, np.nan, dtype=np.float32)
-    enb = np.full(n_c, np.nan, dtype=np.float32)
-    bc_flag = np.zeros(n_c, dtype=bool)
-    matched_dt = np.full(n_c, np.nan, dtype=np.float32)
+    probes_A = all_probe_A if all_probe_A is not None else {spk: probe_A_spk}
+    probes_B = all_probe_B if all_probe_B is not None else {spk: probe_B_spk}
+    excl_A_set = {
+        int(ci) for ci in (excl_A or ())
+        if ci in probe_A_spk and _clause_summary(probe_A_spk[ci])["skipped"]
+    }
+    excl_B_set = {
+        int(ci) for ci in (excl_B or ())
+        if ci in probe_B_spk and _clause_summary(probe_B_spk[ci])["skipped"]
+    }
+
+    def _other_spans(all_probes: Dict[str, Dict[int, List[Dict[str, Any]]]]) -> List[Tuple[float, float, float]]:
+        out: List[Tuple[float, float, float]] = []
+        for osp, pmap in all_probes.items():
+            if osp == spk:
+                continue
+            for oci, items in pmap.items():
+                if oci < len(onos_all) and onos_all[oci] != 0:
+                    continue
+                if oci < len(tokens_all) and len(tokens_all[oci]) < 2:
+                    continue
+                inf = _clause_summary(items)
+                if not inf["skipped"] and inf["dur"] >= 0.15 and float(inf["score"]) >= -2.90:
+                    out.append((float(inf["st"]), float(inf["en"]), float(inf["score"])))
+        return out
+
+    oth_A = _other_spans(probes_A)
+    oth_B = _other_spans(probes_B)
+
+    def _contention_frac(
+        st: float, en: float, my_sc: float, oth_spans: List[Tuple[float, float, float]]
+    ) -> float:
+        dur = max(1e-3, en - st)
+        ov_tot = 0.0
+        for ost, oen, osc in oth_spans:
+            if osc >= my_sc + 0.25:
+                ov = min(en, oen) - max(st, ost)
+                if ov > 0.0:
+                    ov_tot += ov
+        return min(1.0, ov_tot / dur)
+
+    def _clause_clarity(
+        items: List[Dict[str, Any]],
+        tids: List[int],
+        coop_np: np.ndarray,
+        adv_np: Optional[np.ndarray],
+    ) -> Tuple[bool, float, float, float, float]:
+        inf = _clause_summary(items)
+        max_d = max(4.5, 0.65 * len(tids))
+        if inf["skipped"] or not (0.12 <= inf["dur"] <= max_d):
+            return False, -7.0, -7.0, 0.0, 0.0
+        st, en, sc = float(inf["st"]), float(inf["en"]), float(inf["score"])
+        sc_c = float(np.clip(sc, -7.0, -0.6))
+        f0 = max(0, int(round(st / FRAME_SEC)))
+        f1 = min(int(coop_np.shape[0]), int(round(en / FRAME_SEC)) + 1)
+        nb_p = float(np.mean(1.0 - np.exp(coop_np[f0:f1, blank_id]))) if f1 > f0 else 0.50
+        adv_v = 5.5
+        if adv_np is not None and f1 > f0 and tids:
+            sl_adv = adv_np[f0:f1][:, tids]
+            adv_v = float(np.clip(np.mean(np.max(sl_adv, axis=0)), 0.0, 12.0))
+        q = sc_c + 0.22 * (adv_v - 5.5) + 1.5 * (nb_p - 0.55)
+        return True, q, sc, st, en
+
+    def _side_borrow_ev(
+        ok_self: bool, q_self: float, raw_self: float, stolen_self: bool,
+        ok_oth: bool, q_oth: float, raw_oth: float, stolen_oth: bool,
+    ) -> float:
+        # 1. 本侧非同步且明显抢占他方贴麦实词 -> 切 BORROW
+        if stolen_self:
+            if ok_oth and (not stolen_oth) and q_oth >= -3.60:
+                return +2.40
+            return +0.60
+        # 2. 本侧自身清晰且未抢音 -> 无论是否 sync_ok 一律强保 KEEP_OWN，绝不误杀主场
+        self_clear = ok_self and (q_self >= -3.05) and (raw_self >= -3.20)
+        if self_clear:
+            return -1.80
+        # 3. 本侧劣化/闷音/缺失 -> 仅当对侧明确清晰且显著占优时才借轴
+        oth_clear = ok_oth and (not stolen_oth) and (q_oth >= -3.05) and (raw_oth >= -3.20)
+        gap = q_oth - q_self
+        if oth_clear and gap >= 0.90:
+            return +float(min(3.20, 0.95 * gap))
+        # 4. 双方均偏弱（哭腔/掩蔽区）-> 默认中性 0.0，仅极大差距时轻微倾向
+        if (not stolen_oth) and gap >= 1.60 and q_oth >= -3.60:
+            return +0.35 * float(min(3.0, gap - 1.0))
+        if (not stolen_self) and (-gap) >= 1.60 and q_self >= -3.60:
+            return -0.35 * float(min(3.0, (-gap) - 1.0))
+        return 0.0
+
+    ev_borrow_A = np.zeros(n_c, dtype=np.float64)
+    ev_borrow_B = np.zeros(n_c, dtype=np.float64)
+    rawA_arr = np.full(n_c, np.nan, dtype=np.float32)
+    rawB_arr = np.full(n_c, np.nan, dtype=np.float32)
+    qA_arr = np.full(n_c, -7.0, dtype=np.float32)
+    qB_arr = np.full(n_c, -7.0, dtype=np.float32)
+    dt_arr = np.full(n_c, np.nan, dtype=np.float32)
 
     for k, ci in enumerate(c_list):
+        if ci in excl_A_set and ci not in excl_B_set:
+            ev_borrow_A[k] = +50.0
+            ev_borrow_B[k] = -50.0
+            continue
+        if ci in excl_B_set and ci not in excl_A_set:
+            ev_borrow_A[k] = -50.0
+            ev_borrow_B[k] = +50.0
+            continue
+
         toks, tids = tokens_all[ci], clause_tid_seqs[ci]
         if onos_all[ci] != 0 or len(toks) < 2 or len(tids) < 2:
             continue
-        ia, ib = _clause_summary(probe_A_spk[ci]), _clause_summary(probe_B_spk[ci])
-        max_d = max(4.5, 0.65 * len(tids))
-        if not ia["skipped"] and 0.12 <= ia["dur"] <= max_d:
-            sc_a[k], sta[k], ena[k], ta[k] = ia["score"], ia["st"], ia["en"], 0.5 * (ia["st"] + ia["en"])
-        if not ib["skipped"] and 0.12 <= ib["dur"] <= max_d:
-            sc_b[k], stb[k], enb[k], tb[k] = ib["score"], ib["st"], ib["en"], 0.5 * (ib["st"] + ib["en"])
-        if not (np.isnan(sc_a[k]) or np.isnan(sc_b[k])) and sc_a[k] >= -2.55 and sc_b[k] >= -2.55:
-            dt_v = float(ta[k] - tb[k])
+
+        okA, qA, rawA, stA, enA = _clause_clarity(probe_A_spk[ci], tids, coop_A_np, adv_A_np)
+        okB, qB, rawB, stB, enB = _clause_clarity(probe_B_spk[ci], tids, coop_B_np, adv_B_np)
+        if okA:
+            rawA_arr[k] = rawA
+        if okB:
+            rawB_arr[k] = rawB
+
+        sync_ok = False
+        if okA and okB:
+            tA_m, tB_m = 0.5 * (stA + enA), 0.5 * (stB + enB)
+            dt_v = tA_m - tB_m
             hits = [
                 s for s in sim_segs
-                if abs(dt_v - s["dt_AB"]) <= 3.5 and (s["A_st"] - 20.0) <= ta[k] <= (s["A_en"] + 20.0)
+                if abs(dt_v - float(s["dt_AB"])) <= 2.8
+                and (float(s["A_st"]) - 15.0) <= tA_m <= (float(s["A_en"]) + 15.0)
             ]
             if hits:
                 dt_c = float(hits[0]["dt_AB"])
-                dom_B = bool(sc_b[k] >= sc_a[k])
-                s0_d, s1_d = (float(stb[k]), float(enb[k])) if dom_B else (float(sta[k]), float(ena[k]))
+                dom_B = bool(qB >= qA)
                 ps = _active_phoneme_sim(
                     norm_p_B if dom_B else norm_p_A, act_B if dom_B else act_A,
                     [(norm_p_A, act_A)] if dom_B else [(norm_p_B, act_B)],
-                    s0_d, s1_d, dt_c if dom_B else -dt_c, pad_steps=12,
+                    stB if dom_B else stA, enB if dom_B else enA,
+                    dt_c if dom_B else -dt_c, pad_steps=12,
                 )
-                if ps >= 0.25:
-                    bc_flag[k], matched_dt[k] = True, dt_c
+                if ps >= 0.22:
+                    sync_ok = True
+                    dt_arr[k] = dt_c
 
-    raw_cl: List[List[int]] = []
+        stolen_A = (not sync_ok) and okA and (_contention_frac(stA, enA, rawA, oth_A) >= 0.45)
+        stolen_B = (not sync_ok) and okB and (_contention_frac(stB, enB, rawB, oth_B) >= 0.45)
+        if stolen_A:
+            qA = min(qA, -5.0)
+        if stolen_B:
+            qB = min(qB, -5.0)
+        qA_arr[k], qB_arr[k] = qA, qB
+
+        ev_borrow_A[k] = _side_borrow_ev(okA, qA, rawA, stolen_A, okB, qB, rawB, stolen_B)
+        ev_borrow_B[k] = _side_borrow_ev(okB, qB, rawB, stolen_B, okA, qA, rawA, stolen_A)
+
+    borrow_A = _viterbi_2state_keep_borrow(ev_borrow_A, switch_pen=switch_pen)
+    borrow_B = _viterbi_2state_keep_borrow(ev_borrow_B, switch_pen=switch_pen)
+
+    med_all_A = float(np.nanmedian(rawA_arr)) if np.any(~np.isnan(rawA_arr)) else -10.0
+    med_all_B = float(np.nanmedian(rawB_arr)) if np.any(~np.isnan(rawB_arr)) else -10.0
+    clause_sides: List[Optional[str]] = []
     for k in range(n_c):
-        if not bc_flag[k]:
-            continue
-        if raw_cl:
-            pk = raw_cl[-1][-1]
-            # 严禁把相隔大量非共享句（中间可能是单侧主导段）的偶发同步点跨空连成一个巨无霸 SHARED 块
-            non_sh_between = sum(
-                1 for j in range(pk + 1, k)
-                if onos_all[c_list[j]] == 0 and len(tokens_all[c_list[j]]) >= 2 and not bc_flag[j]
-            )
-            dt_span = abs(float(ta[k] - ta[pk]))
-            if (
-                non_sh_between <= 6
-                and (k - pk) <= 14
-                and dt_span <= 35.0
-                and abs(matched_dt[k] - matched_dt[pk]) <= 2.5
-                and abs((ta[k] - ta[pk]) - (tb[k] - tb[pk])) <= 3.0
-            ):
-                raw_cl[-1].append(k)
-                continue
-        raw_cl.append([k])
-    sh_cl = [cl for cl in raw_cl if len(cl) >= 3]
-
-    base_ints: List[Tuple[int, int, bool, Optional[List[int]]]] = []
-    cur = 0
-    for cl in sh_cl:
-        if cl[0] > cur:
-            base_ints.append((cur, cl[0], False, None))
-        base_ints.append((cl[0], cl[-1] + 1, True, cl))
-        cur = cl[-1] + 1
-    if cur < n_c:
-        base_ints.append((cur, n_c, False, None))
-
-    # 切分持续主场切换边界（例如中途换房或双角色镜头切换）
-    dom_ints: List[Tuple[int, int, bool, Optional[List[int]]]] = []
-    for ks, ke, is_sh, cl in base_ints:
-        if is_sh or (ke - ks) < 16:
-            dom_ints.append((ks, ke, is_sh, cl))
-            continue
-        sem_votes: List[Tuple[int, str]] = []
-        for k in range(ks, ke):
-            va = float(sc_a[k]) if not np.isnan(sc_a[k]) else -10.0
-            vb = float(sc_b[k]) if not np.isnan(sc_b[k]) else -10.0
-            if va >= -2.75 and va - vb >= 0.85:
-                sem_votes.append((k, "A"))
-            elif vb >= -2.75 and vb - va >= 0.85:
-                sem_votes.append((k, "B"))
-        flip_cuts = [ks]
-        if len(sem_votes) >= 7:
-            side_runs: List[Tuple[str, int, int, int]] = []
-            for k, sd in sem_votes:
-                if side_runs and side_runs[-1][0] == sd:
-                    ps, fk, _, cnt = side_runs[-1]
-                    side_runs[-1] = (ps, fk, k, cnt + 1)
-                else:
-                    side_runs.append((sd, k, k, 1))
-            strong_runs = [r for r in side_runs if r[3] >= 4]
-            for r_i in range(len(strong_runs) - 1):
-                if strong_runs[r_i][0] != strong_runs[r_i + 1][0]:
-                    cut_k = strong_runs[r_i + 1][1]
-                    if cut_k - flip_cuts[-1] >= 4 and ke - cut_k >= 4:
-                        flip_cuts.append(cut_k)
-        flip_cuts.append(ke)
-        for u in range(len(flip_cuts) - 1):
-            dom_ints.append((flip_cuts[u], flip_cuts[u + 1], False, None))
-
-    final_ints: List[Tuple[int, int, bool, Optional[List[int]]]] = []
-    sim_bounds_A = sorted({float(s["A_st"]) for s in sim_segs})
-    sim_bounds_B = sorted({float(s["B_st"]) for s in sim_segs})
-    for ks, ke, is_sh, cl in dom_ints:
-        if is_sh or (ke - ks) < 30:
-            final_ints.append((ks, ke, is_sh, cl))
-            continue
-        sa_k = [float(sc_a[k]) for k in range(ks, ke) if not np.isnan(sc_a[k])]
-        sb_k = [float(sc_b[k]) for k in range(ks, ke) if not np.isnan(sc_b[k])]
-        use_B = (float(np.median(sb_k)) if sb_k else -10.0) > (float(np.median(sa_k)) if sa_k else -10.0)
-        t_arr = tb if use_B else ta
-        b_list = sim_bounds_B if use_B else sim_bounds_A
-        t_cuts: List[int] = [ks]
-        for b_t in b_list:
-            last_k = t_cuts[-1]
-            if ke - last_k < 24:
-                break
-            hit_k = next(
-                (j for j in range(last_k + 12, ke - 12) if not np.isnan(t_arr[j]) and t_arr[j] >= b_t),
-                None,
-            )
-            if hit_k is not None:
-                t_cuts.append(hit_k)
-        t_cuts.append(ke)
-        for u in range(len(t_cuts) - 1):
-            final_ints.append((t_cuts[u], t_cuts[u + 1], False, None))
-
-    def _is_clear_home(vals: List[float]) -> bool:
-        if not vals:
-            return False
-        if len(vals) < 4:
-            return max(vals) >= -2.00
-        return float(np.percentile(vals, 75)) >= -2.55 and float(np.median(vals)) >= -3.40
+        bA, bB = borrow_A[k], borrow_B[k]
+        if (not bA) and (not bB):
+            clause_sides.append("SHARED")
+        elif (not bA) and bB:
+            clause_sides.append("A")
+        elif bA and (not bB):
+            clause_sides.append("B")
+        else:
+            if abs(float(qA_arr[k]) - float(qB_arr[k])) >= 0.3:
+                clause_sides.append("A" if qA_arr[k] >= qB_arr[k] else "B")
+            else:
+                clause_sides.append("A" if med_all_A >= med_all_B else "B")
 
     seg_records: List[Dict[str, Any]] = []
-    for ks, ke, is_sh, cl in final_ints:
-        sa = [float(sc_a[k]) for k in range(ks, ke) if not np.isnan(sc_a[k])]
-        sb = [float(sc_b[k]) for k in range(ks, ke) if not np.isnan(sc_b[k])]
-        med_a = float(np.median(sa)) if sa else -10.0
-        med_b = float(np.median(sb)) if sb else -10.0
-        p75_a = float(np.percentile(sa, 75)) if sa else -10.0
-        p75_b = float(np.percentile(sb, 75)) if sb else -10.0
-        clr_a, clr_b = _is_clear_home(sa), _is_clear_home(sb)
-
-        if is_sh and clr_a and clr_b:
-            dt_m = float(np.median(matched_dt[cl]))
-            if abs(med_a - med_b) <= 1.15:
-                home = "SHARED"
-                seg_type = f"SHARED(dt={dt_m:+.2f}s)"
-            else:
-                home = "A" if med_a >= med_b else "B"
-                seg_type = f"SPLIT_SYNC(dt={dt_m:+.2f}s)"
-            ta_span = (float(np.min(ta[cl])), float(np.max(ta[cl])))
-            tb_span = (float(np.min(tb[cl])), float(np.max(tb[cl])))
-        elif clr_a and clr_b:
-            home = "SHARED" if abs(med_a - med_b) <= 0.85 else ("A" if med_a >= med_b else "B")
-            seg_type = "DUAL_CLEAR"
-            ta_span = (float(np.nanmin(ta[ks:ke])) if sa else 0.0, float(np.nanmax(ta[ks:ke])) if sa else dur_A)
-            tb_span = (float(np.nanmin(tb[ks:ke])) if sb else 0.0, float(np.nanmax(tb[ks:ke])) if sb else dur_B)
-        elif clr_a:
-            home, seg_type = "A", "SPLIT"
-            ta_span, tb_span = None, None
-        elif clr_b:
-            home, seg_type = "B", "SPLIT"
-            ta_span, tb_span = None, None
-        else:
-            home, seg_type = None, "SUBTHRESH"
-            ta_span, tb_span = None, None
-
+    ks = 0
+    while ks < n_c:
+        ke = ks
+        while ke + 1 < n_c and clause_sides[ke + 1] == clause_sides[ks]:
+            ke += 1
+        st_name = clause_sides[ks]
+        sa = [float(rawA_arr[j]) for j in range(ks, ke + 1) if not np.isnan(rawA_arr[j])]
+        sb = [float(rawB_arr[j]) for j in range(ks, ke + 1) if not np.isnan(rawB_arr[j])]
+        dts = [float(dt_arr[j]) for j in range(ks, ke + 1) if not np.isnan(dt_arr[j])]
+        is_unilat = any(c_list[j] in excl_A_set or c_list[j] in excl_B_set for j in range(ks, ke + 1))
+        seg_type = (
+            "UNILAT"
+            if is_unilat
+            else (f"SHARED(dt={float(np.median(dts)):+.2f}s)" if (st_name == "SHARED" and dts) else "DECOUPLED")
+        )
         seg_records.append({
-            "k_start": ks, "k_end": ke - 1, "home": home, "raw_clear": (clr_a or clr_b),
-            "seg_type": seg_type, "q_A": med_a, "q_B": med_b, "p75_A": p75_a, "p75_B": p75_b,
-            "ta_span": ta_span, "tb_span": tb_span,
-            "dt_med": float(np.median(matched_dt[cl])) if (is_sh and cl) else None,
+            "k_start": ks, "k_end": ke, "home": st_name, "raw_clear": True,
+            "seg_type": seg_type,
+            "q_A": float(np.median(sa)) if sa else -10.0,
+            "q_B": float(np.median(sb)) if sb else -10.0,
+            "p75_A": float(np.percentile(sa, 75)) if sa else -10.0,
+            "p75_B": float(np.percentile(sb, 75)) if sb else -10.0,
+            "ta_span": None, "tb_span": None,
+            "dt_med": float(np.median(dts)) if dts else None,
         })
-
-    # 孤立噪声小块反抖平滑：防止 1 个极小 SPLIT 块（<=16 句且无压倒性清晰度优势）劫持大片 SUBTHRESH
-    cnt_a0 = sum(s["k_end"] - s["k_start"] + 1 for s in seg_records if s["raw_clear"] and s["home"] == "A")
-    cnt_b0 = sum(s["k_end"] - s["k_start"] + 1 for s in seg_records if s["raw_clear"] and s["home"] == "B")
-    dom_tot0 = cnt_a0 + cnt_b0
-    strong_prior = None
-    if dom_tot0 >= 30:
-        if cnt_a0 >= 0.72 * dom_tot0:
-            strong_prior = "A"
-        elif cnt_b0 >= 0.72 * dom_tot0:
-            strong_prior = "B"
-    for i, sg in enumerate(seg_records):
-        seg_len = sg["k_end"] - sg["k_start"] + 1
-        if not sg["raw_clear"] or sg["home"] not in ("A", "B") or seg_len > 18:
-            continue
-        opp = "B" if sg["home"] == "A" else "A"
-        margin = (sg["q_A"] - sg["q_B"]) if sg["home"] == "A" else (sg["q_B"] - sg["q_A"])
-        # 左右最近的大体量清晰块 (>= 20 句)
-        left_big = next((seg_records[j]["home"] for j in range(i - 1, -1, -1) if seg_records[j]["raw_clear"] and (seg_records[j]["k_end"] - seg_records[j]["k_start"] + 1) >= 20), None)
-        right_big = next((seg_records[j]["home"] for j in range(i + 1, len(seg_records)) if seg_records[j]["raw_clear"] and (seg_records[j]["k_end"] - seg_records[j]["k_start"] + 1) >= 20), None)
-        flanked_by_opp = (left_big == opp and right_big in (opp, "SHARED", None)) or (right_big == opp and left_big in (opp, "SHARED", None))
-        if strong_prior == opp and flanked_by_opp and margin < 1.35:
-            sg["home"] = None
-            sg["raw_clear"] = False
-            sg["seg_type"] = "SUBTHRESH"
-
-    cnt_a = sum(s["k_end"] - s["k_start"] + 1 for s in seg_records if s["raw_clear"] and s["home"] == "A")
-    cnt_b = sum(s["k_end"] - s["k_start"] + 1 for s in seg_records if s["raw_clear"] and s["home"] == "B")
-    pref_nonshared = "B" if cnt_b >= cnt_a else "A"
-    for i, sg in enumerate(seg_records):
-        if sg["home"] is not None:
-            continue
-        left_nh, left_w = None, 0
-        for ni in range(i - 1, -1, -1):
-            if seg_records[ni]["raw_clear"]:
-                left_nh = seg_records[ni]["home"]
-                left_w = seg_records[ni]["k_end"] - seg_records[ni]["k_start"] + 1
-                break
-        right_nh, right_w = None, 0
-        for ni in range(i + 1, len(seg_records)):
-            if seg_records[ni]["raw_clear"]:
-                right_nh = seg_records[ni]["home"]
-                right_w = seg_records[ni]["k_end"] - seg_records[ni]["k_start"] + 1
-                break
-        if left_nh in ("A", "B") and right_nh in ("A", "B") and left_nh != right_nh:
-            if abs(sg["p75_A"] - sg["p75_B"]) >= 0.45:
-                sg["home"] = "B" if sg["p75_B"] >= sg["p75_A"] else "A"
-            else:
-                sg["home"] = left_nh if left_w >= right_w else right_nh
-        elif left_nh in ("A", "B"):
-            sg["home"] = left_nh
-        elif right_nh in ("A", "B"):
-            sg["home"] = right_nh
-        elif left_nh == "SHARED" or right_nh == "SHARED":
-            sg["home"] = ("A" if sg["p75_A"] > sg["p75_B"] else "B") if abs(sg["p75_A"] - sg["p75_B"]) >= 0.80 else pref_nonshared
-
-    # 同步双麦高频拟声/音效救援（当全轨拟声偏多拉低 p75，但同步覆盖率或 p85 明确清晰时）
-    if not any(sg["raw_clear"] for sg in seg_records):
-        sa_all = [float(sc_a[k]) for k in range(n_c) if not np.isnan(sc_a[k])]
-        sb_all = [float(sc_b[k]) for k in range(n_c) if not np.isnan(sc_b[k])]
-        p85_a = float(np.percentile(sa_all, 85)) if sa_all else -10.0
-        p85_b = float(np.percentile(sb_all, 85)) if sb_all else -10.0
-        p75_a_all = float(np.percentile(sa_all, 75)) if sa_all else -10.0
-        p75_b_all = float(np.percentile(sb_all, 75)) if sb_all else -10.0
-        n_sync = int(np.sum(bc_flag))
-        sync_cov = sum(
-            max(0.0, min(float(s["A_en"]) - float(s["A_st"]), float(s["B_en"]) - float(s["B_st"])))
-            for s in sim_segs
-        ) / max(dur_A, dur_B, 1.0)
-        if max(p85_a, p85_b) >= -2.20 or (sync_cov >= 0.70 and max(p85_a, p85_b) >= -2.60):
-            home_fb = (
-                "SHARED"
-                if (n_sync >= 4 or sync_cov >= 0.70) and abs(p85_a - p85_b) <= 0.85
-                else ("B" if (p85_b + p75_b_all) >= (p85_a + p75_a_all) else "A")
-            )
-            for sg in seg_records:
-                sg["home"] = home_fb
-
-    clause_sides: List[Optional[str]] = [None] * n_c
-    for sg in seg_records:
-        for k in range(sg["k_start"], sg["k_end"] + 1):
-            clause_sides[k] = sg["home"]
+        ks = ke + 1
     return clause_sides, seg_records
 
 
@@ -351,12 +467,60 @@ def _build_fg_masks(
     return fg_mask, fg_char, spans
 
 
+def _coop_cross_view_agreement(
+    norm_src: np.ndarray,
+    act_src: np.ndarray,
+    norm_tgt: np.ndarray,
+    act_tgt: np.ndarray,
+    st_src: float,
+    en_src: float,
+    dt_src_to_tgt: float,
+    max_lag_frames: int = 2,
+    min_win_sec: float = 2.0,
+) -> float:
+    """在精确同步偏移 dt_used (±max_lag_frames) 上计算合作混合声道的局部跨麦音素一致性。
+
+    - 使用精确声学同步偏移 dt_used（而非单句边界漂移后的 dt）与最小 2.0s 对称上下文窗，
+      消除短子句 (<0.6s) 偶然元音碰撞造成的方差；
+    - 仅评估合作混合声道 (coop) 的活跃并集 (act_src | act_tgt)：
+      两支麦录到同一股客视角独白时余弦一致性高（~0.60-0.80），
+      一旦主视角角色在目标轨贴麦发言，目标轨音素分布立刻分叉（~0.35-0.50）。
+    """
+    dur = max(0.0, en_src - st_src)
+    if dur < min_win_sec:
+        mid = 0.5 * (st_src + en_src)
+        st_src = mid - 0.5 * min_win_sec
+        en_src = mid + 0.5 * min_win_sec
+    f0 = max(0, int(round(st_src / FRAME_SEC)))
+    f1 = min(int(norm_src.shape[0]), int(round(en_src / FRAME_SEC)))
+    wf = f1 - f0
+    if wf < 2:
+        return 0.0
+    p_s = norm_src[f0:f1]
+    a_s = act_src[f0:f1]
+    shift_f = int(round(dt_src_to_tgt / FRAME_SEC))
+    t_len = int(norm_tgt.shape[0])
+    best = 0.0
+    for df in range(-max_lag_frames, max_lag_frames + 1):
+        ft = f0 + shift_f + df
+        if ft < 0 or ft + wf > t_len:
+            continue
+        union = a_s | act_tgt[ft : ft + wf]
+        if not np.any(union):
+            continue
+        dots = np.sum(p_s[union] * norm_tgt[ft : ft + wf][union], axis=1)
+        val = float(np.mean(dots))
+        if val > best:
+            best = val
+    return best
+
+
 def refine_home_segments(
     active_home_spks: List[str],
     spk_home_clauses: Dict[str, List[int]],
     spk_all_clauses: Dict[str, List[int]],
     probe_target: Dict[str, Dict[int, List[Dict[str, Any]]]],
-    away_raw_hits: Sequence[Tuple[float, float, float]],
+    away_raw_hits: Sequence[Tuple[float, ...]],
     alignment_tokens: Sequence[Sequence[str]],
     line_group: Sequence[int],
     ono_clause_flags: Sequence[int],
@@ -366,7 +530,7 @@ def refine_home_segments(
     coop_target: torch.Tensor,
     solo_checker: _AudioSoloChecker,
 ) -> Dict[str, Dict[int, List[Dict[str, Any]]]]:
-    """全量接受 Home/SHARED 块对齐结果，仅对落入单声源独占碰撞区的弱句在 ±15s 局部窗内修复。"""
+    """全量接受 Home/SHARED 块对齐结果，仅对落入独占碰撞区的弱句在 ±15s 局部窗内修复。"""
     out = {s: copy.deepcopy(probe_target[s]) for s in active_home_spks}
     if not active_home_spks or (not away_raw_hits and len(active_home_spks) < 2):
         return out
@@ -402,7 +566,7 @@ def refine_home_segments(
         return [{"token": t, "score": 0.0, "skipped": True, "ono_skipped": True, "line_index": ci} for t in alignment_tokens[ci]]
 
     for spk in active_home_spks:
-        spk_hits: List[Tuple[float, float, float]] = list(away_raw_hits)
+        spk_hits: List[Tuple[float, ...]] = list(away_raw_hits)
         for other_spk in active_home_spks:
             if other_spk == spk:
                 continue
@@ -415,8 +579,29 @@ def refine_home_segments(
         if not spk_hits:
             continue
 
-        solo_spans = [(st_a, en_a) for st_a, en_a, _ in spk_hits if _is_solo_cached(st_a, en_a)]
-        simul_spans = [(st_a, en_a) for st_a, en_a, _ in spk_hits if not _is_solo_cached(st_a, en_a)]
+        # 归属判定：
+        # - 跨视角 4 元组 (st, en, sc, c_agree)：直接用双视角 coop 跨麦音素一致性连续加权，
+        #   既避免远距混响误判为非独白，也杜绝主视角贴麦说话时被单轨 _AudioSoloChecker 反向误伤；
+        # - 同视角他方 3 元组 (st, en, sc)：退回单轨立体声 _AudioSoloChecker。
+        weighted_solo: List[Tuple[float, float, float]] = []
+        simul_spans: List[Tuple[float, float]] = []
+        for hit in spk_hits:
+            st_a, en_a = float(hit[0]), float(hit[1])
+            if len(hit) >= 4:
+                c_agree = float(hit[3])
+                w = float(np.clip((c_agree - 0.50) / 0.15, 0.0, 1.0))
+                if w >= 0.35:
+                    weighted_solo.append((st_a, en_a, w))
+                else:
+                    simul_spans.append((st_a, en_a))
+            else:
+                if _is_solo_cached(st_a, en_a):
+                    weighted_solo.append((st_a, en_a, 1.0))
+                else:
+                    simul_spans.append((st_a, en_a))
+
+        weighted_solo.sort(key=lambda x: (x[0], x[1]))
+        solo_spans = [(st_a, en_a) for st_a, en_a, _ in weighted_solo]
         m_solo = _merge_spans(solo_spans, 2.0)
         m_simul = _merge_spans(simul_spans, 1.2)
         all_claims = m_solo + m_simul
@@ -425,18 +610,32 @@ def refine_home_segments(
         l_mod, r_mod, st_mod = em_L_np.copy(), em_R_np.copy(), coop_np.copy()
         filler_logp = (max_nb - np.float32(1.35)).astype(np.float32)
 
-        for st_s, en_s in m_solo:
+        solo_weight = np.zeros(T_all, dtype=np.float32)
+        prev_span: Optional[Tuple[float, float, float]] = None
+        for st_s, en_s, w_s in weighted_solo:
             f0 = max(0, int(round((st_s - 0.05) / FRAME_SEC)))
             f1 = min(T_all, int(round((en_s + 0.05) / FRAME_SEC)))
-            if f1 <= f0:
-                continue
+            if f1 > f0:
+                solo_weight[f0:f1] = np.maximum(solo_weight[f0:f1], np.float32(w_s))
+            if prev_span is not None and st_s - prev_span[1] <= 2.0:
+                g0 = max(0, int(round(prev_span[1] / FRAME_SEC)))
+                g1 = min(T_all, int(round(st_s / FRAME_SEC)))
+                if g1 > g0:
+                    w_bridge = np.float32(min(prev_span[2], w_s))
+                    solo_weight[g0:g1] = np.maximum(solo_weight[g0:g1], w_bridge)
+            if prev_span is None or en_s > prev_span[1]:
+                prev_span = (st_s, en_s, w_s)
+
+        active_solo_f = solo_weight > 0.0
+        if np.any(active_solo_f):
             fl = np.float32(-5.8)
+            pen_col = (np.float32(2.6) * solo_weight[active_solo_f])[:, None]
             for arr in (l_mod, r_mod, st_mod):
-                cur = arr[f0:f1, valid_cls]
-                arr[f0:f1, valid_cls] = np.maximum(cur - np.float32(2.6), np.minimum(cur, fl))
-            filler_logp[f0:f1] = np.maximum(
-                filler_logp[f0:f1],
-                np.maximum(coop_np[f0:f1, blank_id], max_nb[f0:f1] - np.float32(0.10)),
+                cur = arr[active_solo_f][:, valid_cls]
+                arr[np.ix_(active_solo_f, valid_cls)] = np.maximum(cur - pen_col, np.minimum(cur, fl))
+            filler_logp[active_solo_f] = np.maximum(
+                filler_logp[active_solo_f],
+                np.maximum(coop_np[active_solo_f, blank_id], max_nb[active_solo_f] - np.float32(0.10)),
             )
 
         for st_s, en_s in m_simul:
@@ -460,7 +659,7 @@ def refine_home_segments(
             else:
                 runs.append([ci])
 
-        for run_cls in runs:
+        for r_idx, run_cls in enumerate(runs):
             sem_pos = [
                 idx_c for idx_c, ci in enumerate(run_cls)
                 if ono_clause_flags[ci] == 0 and not _clause_summary(out[spk][ci])["skipped"]
@@ -471,8 +670,26 @@ def refine_home_segments(
             valid_sts = [x for x in valid_sts if not x["skipped"] and x["dur"] > 0.05]
             if not valid_sts:
                 continue
-            run_lo = max(0.0, min(float(x["st"]) for x in valid_sts) - 15.0)
-            run_hi = min(T_all * FRAME_SEC, max(float(x["en"]) for x in valid_sts) + 15.0)
+            cur_min_st = min(float(x["st"]) for x in valid_sts)
+            cur_max_en = max(float(x["en"]) for x in valid_sts)
+            run_lo = max(0.0, cur_min_st - 15.0)
+            run_hi = min(T_all * FRAME_SEC, cur_max_en + 15.0)
+
+            # 同说话人跨段单调边界与非重叠保护：禁止局部精修倒跳吞并同角色相邻 HOME 段的已对齐区间
+            other_own_spans: List[Tuple[float, float]] = []
+            for o_idx, o_run in enumerate(runs):
+                if o_idx == r_idx:
+                    continue
+                for o_ci in o_run:
+                    o_inf = _clause_summary(out[spk][o_ci])
+                    if o_inf["skipped"] or float(o_inf["dur"]) <= 0.05:
+                        continue
+                    o_st, o_en = float(o_inf["st"]), float(o_inf["en"])
+                    other_own_spans.append((o_st, o_en))
+                    if o_idx < r_idx and o_en <= cur_min_st + 0.50:
+                        run_lo = max(run_lo, o_en)
+                    elif o_idx > r_idx and o_st >= cur_max_en - 0.50:
+                        run_hi = min(run_hi, o_st)
 
             is_col: List[bool] = []
             is_short_col: List[bool] = []
@@ -526,6 +743,12 @@ def refine_home_segments(
                 if f_hi < T_all:
                     em_win[f_hi:, valid_cls] = -15.0
                     em_win[f_hi:, blank_id] = 0.0
+                for o_st, o_en in other_own_spans:
+                    of0 = max(f_lo, int(np.floor(o_st / FRAME_SEC)))
+                    of1 = min(f_hi, int(np.ceil(o_en / FRAME_SEC)))
+                    if of1 > of0:
+                        em_win[of0:of1, valid_cls] = -15.0
+                        em_win[of0:of1, blank_id] = 0.0
 
                 realigned_blk = _align_subset_clauses(
                     sub_indices=sub_sem,
@@ -557,14 +780,23 @@ def refine_home_segments(
                         break
                     new_scs.append(_unmasked_clause_mean_score(realigned_blk[ci], coop_np, tok_dict))
                     n_inf = _clause_summary(realigned_blk[ci])
-                    new_solo_ov += sum(max(0.0, min(ce, float(n_inf["en"])) - max(cs, float(n_inf["st"]))) for cs, ce in m_solo)
+                    n_st, n_en = float(n_inf["st"]), float(n_inf["en"])
+                    if any(min(o_en, n_en) - max(o_st, n_st) >= 0.15 for o_st, o_en in other_own_spans):
+                        valid_blk = False
+                        break
+                    new_solo_ov += sum(max(0.0, min(ce, n_en) - max(cs, n_st)) for cs, ce in m_solo)
                 solo_margin = 1.80 if any(is_short_col[pi] for pi in range(k0, k1 + 1)) else 0.50
+                mean_old = float(np.mean(old_scs))
+                mean_new = float(np.mean(new_scs))
                 cleared_solo = (
                     old_solo_ov >= 0.25
-                    and new_solo_ov <= 0.10
-                    and float(np.mean(new_scs)) >= max(-3.50, float(np.mean(old_scs)) - solo_margin)
+                    and new_solo_ov <= max(0.10, 0.20 * old_solo_ov)
+                    and (
+                        mean_new >= mean_old - 0.10
+                        or mean_new >= max(-3.50, mean_old - solo_margin)
+                    )
                 )
-                if not valid_blk or (not cleared_solo and float(np.mean(new_scs)) <= float(np.mean(old_scs)) + 0.15):
+                if not valid_blk or (not cleared_solo and mean_new <= mean_old + 0.15):
                     continue
 
                 for ci in sub_sem:
@@ -589,46 +821,75 @@ def refine_home_segments(
 
 
 # ══════════════════════════════════════════════════════════════════════════
-#  4. 客视角局部 Δt 小窗检索与过滤 (Align Away Speaker by Δt)
+#  4. 客视角精确 Δt 窄窗观测与 2 状态可听性 HMM 投影 (Away Projection HMM)
 # ══════════════════════════════════════════════════════════════════════════
 
-def _candidate_dts_at_time(t_h: float, sim_segs: Sequence[Dict[str, Any]], sign: float) -> List[float]:
-    """从纯声学 SimSeg 提取主视角时刻 t_h 处的候选 Δt 列表。"""
-    if not sim_segs:
-        return []
-    min_h = min(float(s["B_st"] if sign > 0 else s["A_st"]) for s in sim_segs)
-    max_h = max(float(s["B_en"] if sign > 0 else s["A_en"]) for s in sim_segs)
-    if t_h < min_h - 45.0 or t_h > max_h + 45.0:
-        return []
-
-    cands: List[float] = [
-        float(sign * s["dt_AB"])
-        for s in sim_segs
-        if ((s["B_st"] if sign > 0 else s["A_st"]) - 15.0) <= t_h <= ((s["B_en"] if sign > 0 else s["A_en"]) + 15.0)
-    ]
-    has_active_cov = len(cands) > 0
-    modes: List[float] = []
-    for s in sorted(
-        sim_segs,
-        key=lambda x: min(
-            abs(t_h - (x["B_st"] if sign > 0 else x["A_st"])),
-            abs(t_h - (x["B_en"] if sign > 0 else x["A_en"])),
-        ),
-    ):
-        st_s, en_s = (s["B_st"], s["B_en"]) if sign > 0 else (s["A_st"], s["A_en"])
-        dist = 0.0 if st_s - 15.0 <= t_h <= en_s + 15.0 else min(abs(t_h - st_s), abs(t_h - en_s))
-        is_exp = t_h > en_s + 15.0
-        if dist > 650.0 or (has_active_cov and is_exp):
-            continue
-        if not any(abs(s["dt_AB"] - m_dt) <= 4.0 for m_dt in modes):
-            modes.append(float(s["dt_AB"]))
-            cands.append(float(sign * s["dt_AB"]))
-
+def _candidate_dts_at_time(
+    t_h: float, sim_segs: Sequence[Dict[str, Any]], sign: float, edge_pad: float = 3.0
+) -> List[float]:
+    """从 Step 1 互斥同步段中查询覆盖主视角时刻 t_h 的精确 Δt（不再 650s 盲目外推）。"""
     unique: List[float] = []
-    for dt in cands:
-        if not any(abs(dt - u) <= 0.8 for u in unique):
-            unique.append(dt)
+    for s in sim_segs:
+        st_s = float(s["B_st"] if sign > 0 else s["A_st"])
+        en_s = float(s["B_en"] if sign > 0 else s["A_en"])
+        if st_s - edge_pad <= t_h <= en_s + edge_pad:
+            dt = float(sign * s["dt_AB"])
+            if not any(abs(dt - u) <= 0.8 for u in unique):
+                unique.append(dt)
     return unique
+
+
+def _decode_audible_hmm(
+    obs_lls: Sequence[float],
+    gaps: Sequence[float],
+    trans_pen: float = 2.4,
+    init_audible_prior: float = -1.2,
+    max_gap_sec: float = 45.0,
+) -> List[bool]:
+    """2 状态隐马尔可夫模型（MUTED=0 / AUDIBLE=1），沿同步段解码客视角连续可听性。
+
+    - 无遮蔽帧提供正/负对数似然比（obs_ll > 0 支持可听，< 0 支持静音/不在场）；
+    - 被主视角贴麦人声遮蔽的帧 obs_ll ≈ 0（贝叶斯中性），自然继承同房场景状态；
+    - 超过 max_gap_sec 的长间隙重置先验，防止旧场景状态跨长空档泄漏。
+    """
+    n = len(obs_lls)
+    if n == 0:
+        return []
+    out = [False] * n
+    i0 = 0
+    while i0 < n:
+        i1 = i0 + 1
+        while i1 < n and gaps[i1] <= max_gap_sec:
+            i1 += 1
+        m = i1 - i0
+        dp0 = np.zeros(m, dtype=np.float64)
+        dp1 = np.zeros(m, dtype=np.float64)
+        bp0 = np.zeros(m, dtype=np.int8)
+        bp1 = np.zeros(m, dtype=np.int8)
+        dp0[0] = 0.0
+        dp1[0] = init_audible_prior + float(obs_lls[i0])
+        for j in range(1, m):
+            ll = float(obs_lls[i0 + j])
+            stay0 = dp0[j - 1]
+            sw10 = dp1[j - 1] - trans_pen
+            if stay0 >= sw10:
+                dp0[j], bp0[j] = stay0, 0
+            else:
+                dp0[j], bp0[j] = sw10, 1
+
+            stay1 = dp1[j - 1]
+            sw01 = dp0[j - 1] - trans_pen
+            if stay1 >= sw01:
+                dp1[j], bp1[j] = stay1 + ll, 1
+            else:
+                dp1[j], bp1[j] = sw01 + ll, 0
+
+        st = 1 if dp1[m - 1] > dp0[m - 1] else 0
+        for j in range(m - 1, -1, -1):
+            out[i0 + j] = (st == 1)
+            st = int(bp1[j] if st == 1 else bp0[j])
+        i0 = i1
+    return out
 
 
 def align_away_speaker_by_dt(
@@ -652,384 +913,1134 @@ def align_away_speaker_by_dt(
     eval_cache: Optional[Dict[Tuple[Any, ...], Tuple[Optional[Dict[str, Any]], List[Tuple[int, int]]]]] = None,
     fg_changed_cs: Optional[np.ndarray] = None,
     line_group: Optional[Sequence[int]] = None,
-) -> Tuple[Dict[int, List[Dict[str, Any]]], List[Tuple[float, float, float]]]:
-    """在纯声学 SimSeg 提供的 Δt 局部小窗口内对齐隔壁视角子句并保留高置信度命中。"""
+    exclude_clauses: Optional[Sequence[int]] = None,
+) -> Tuple[Dict[int, List[Dict[str, Any]]], List[Tuple[float, float, float, float]]]:
+    """基于 Step 1 互斥同步段 Δt(t) + 窄窗声学观测 + 2 状态可听性 HMM 投影客视角台词。"""
     sign = 1.0 if target_side == "A" else -1.0
     tok_dict = _get_tokenizer_dict(ctx_target)
-    dur_target = float(channels_target[0].shape[0]) * FRAME_SEC
+    T_t_len = int(channels_target[0].shape[0])
+    dur_target = float(T_t_len) * FRAME_SEC
+    norm_t0, act_t0 = tgt_norm_acts[0]
+
     out_map: Dict[int, List[Dict[str, Any]]] = {
         ci: [{"token": t, "score": 0.0, "skipped": True, "ono_skipped": True, "line_index": ci} for t in toks_all[ci]]
         for ci in c_away
     }
-
+    if exclude_clauses:
+        excl_set = set(exclude_clauses)
+        c_away = [ci for ci in c_away if ci not in excl_set]
     if not sim_segs or not c_away:
         return out_map, []
 
     n_c = len(c_away)
-    cand_dt_pool = sorted({round(float(sign * s["dt_AB"]), 2) for s in sim_segs})
-
     home_times = np.zeros((n_c, 2), dtype=np.float32)
     is_sem = np.zeros(n_c, dtype=bool)
-    local_r_lists: List[List[Tuple[int, bool]]] = [[] for _ in range(n_c)]
     for k, ci in enumerate(c_away):
         tids = clause_tid_seqs[ci]
         toks = toks_all[ci]
         surf_str = surfaces_all[ci] if ci < len(surfaces_all) else "".join(toks)
         is_sfx = _is_pure_sfx_clause(surf_str, toks, tok_dict=tok_dict)
-        is_sem[k] = (onos_all[ci] == 0 and not is_sfx and len(tids) >= 3)
+        is_sem[k] = (onos_all[ci] == 0 and not is_sfx and len(tids) >= 2)
         inf_h = _clause_summary(probe_home_spk[ci])
-        if inf_h["skipped"] or not tids:
+        if inf_h["skipped"] or not tids or inf_h["en"] <= inf_h["st"]:
             continue
-        hst, hen = float(inf_h["st"]), float(inf_h["en"])
-        hmid = 0.5 * (hst + hen)
-        home_times[k, 0], home_times[k, 1] = hst, hen
-        local_dts = _candidate_dts_at_time(hmid, sim_segs, sign)
-        cov_dts = [
-            float(sign * s["dt_AB"])
-            for s in sim_segs
-            if ((s["B_st"] if sign > 0 else s["A_st"]) - 15.0) <= hmid <= ((s["B_en"] if sign > 0 else s["A_en"]) + 15.0)
-        ]
-        for r_idx, dt_cand in enumerate(cand_dt_pool):
-            if any(abs(dt_cand - ldt) <= 1.2 for ldt in local_dts):
-                is_cov = any(abs(dt_cand - cdt) <= 1.2 for cdt in cov_dts)
-                local_r_lists[k].append((r_idx, is_cov))
+        home_times[k, 0], home_times[k, 1] = float(inf_h["st"]), float(inf_h["en"])
 
-    def _eval_at_dt(
-        k: int, ci: int, hst: float, hen: float, dt_use: float, r_idx: int, is_cov: bool
-    ) -> Optional[Dict[str, Any]]:
-        if hst + dt_use < -1.0 or hen + dt_use > dur_target + 1.0:
+    def _observe_clause(k: int, ci: int, hst: float, hen: float, dt_use: float) -> Optional[Dict[str, Any]]:
+        st_p, en_p = hst + dt_use, hen + dt_use
+        if st_p < -0.25 or en_p > dur_target + 0.25 or en_p <= st_p + 0.04:
             return None
-        ckey = (ci, round(hst, 4), round(hen, 4), round(dt_use, 4), bool(is_sem[k]), bool(is_cov))
+        ckey = (ci, round(hst, 4), round(hen, 4), round(dt_use, 4), bool(is_sem[k]))
         if eval_cache is not None and fg_changed_cs is not None and ckey in eval_cache:
             cached_res, touched_wins = eval_cache[ckey]
             if all(int(fg_changed_cs[w1]) == int(fg_changed_cs[w0]) for (w0, w1) in touched_wins):
-                if cached_res is None:
-                    return None
-                return {**cached_res, "k": k, "r_idx": r_idx, "is_cov": is_cov}
+                return None if cached_res is None else {**cached_res, "k": k}
+
+        pad = 1.40 if is_sem[k] else 0.80
+        f_st = max(0, min(T_t_len - 1, int(round(st_p / FRAME_SEC))))
+        f_en = max(f_st + 1, min(T_t_len, int(round(en_p / FRAME_SEC))))
+        w0 = max(0, int(round((st_p - pad) / FRAME_SEC)))
+        w1 = min(T_t_len, int(round((en_p + pad) / FRAME_SEC)))
+        touched_wins = [(w0, w1)]
+
+        fov_proj = float(np.mean(fg_mask[f_st:f_en])) if fg_mask is not None else 0.0
+        act_tgt_frac = float(np.mean(act_t0[f_st:f_en]))
 
         toks, tids = toks_all[ci], clause_tid_seqs[ci]
-        hmid = 0.5 * (hst + hen)
-        pad = (3.5 if len(tids) > 4 else 2.2) if is_sem[k] else 1.8
-        T_t_len = int(channels_target[0].shape[0])
-        touched_wins: List[Tuple[int, int]] = [(
-            max(0, int(round((hst + dt_use - pad) / FRAME_SEC))),
-            min(T_t_len, int(round((hen + dt_use + pad) / FRAME_SEC))),
-        )]
-
-        def _store_cache(val: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-            if eval_cache is not None and fg_changed_cs is None:
-                eval_cache[ckey] = (val, touched_wins)
-            return val
-
         vr = slice_ctc_verify_clause(
-            toks, ctx_target, channels_target, adv_target, hst + dt_use, hen + dt_use, pad,
+            toks, ctx_target, channels_target, adv_target, st_p, en_p, pad,
             fg_mask, fg_char_mask, tids, build_tokens=False,
         )
-        if not vr["matched"]:
-            return _store_cache(None)
-        st_v, en_v = float(vr["start_sec"]), float(vr["end_sec"])
-        dto = 0.5 * (st_v + en_v) - hmid
-        drift = abs(dto - dt_use)
-        sc = float(vr["score"])
-        sc_bal = float(vr["sc_bal"])
-        adv = float(vr["adv"])
-        fov = float(vr["fg_overlap"])
-        dur_ratio = float(vr["dur_ratio"])
-        q_bal = sc_bal + 0.45 * adv
-        dur_pen = 0.25 * abs(float(np.log(max(0.15, dur_ratio))))
-        drift_pen = 0.65 * max(0.0, drift - 0.65)
-        ph_s = _active_phoneme_sim(norm_p_home, act_home, tgt_norm_acts, hst, hen, dto) if is_sem[k] else 0.0
-        q_eff = q_bal - 2.0 * fov - dur_pen - drift_pen + 1.5 * max(0.0, ph_s - 0.30)
-
-        if is_sem[k]:
-            if fov >= 0.85 or adv < 3.20 or q_bal < -3.95 or sc_bal < -6.00:
-                return _store_cache(None)
-            # 标准 1：SimSeg 同步漂移硬截断（禁止在 ±3.5s 宽窗内大漂移碰瓷前景角色）
-            max_drift = 1.35 if is_cov else 2.20
-            if drift > max_drift and not (sc_bal >= -2.35 and ph_s >= 0.42):
-                return _store_cache(None)
-            # 标准 2：跨视角音素同源度兜底（低同源 + 低声学分 + 有前景重叠或偏离同步点 -> 碰瓷假阳性）
-            if ph_s < 0.22 and sc_bal < -3.60 and (fov >= 0.30 or drift >= 0.75):
-                return _store_cache(None)
+        matched = bool(vr["matched"])
+        hmid = 0.5 * (hst + hen)
+        if matched:
+            st_v, en_v = float(vr["start_sec"]), float(vr["end_sec"])
+            dto = 0.5 * (st_v + en_v) - hmid
+            drift = abs(dto - dt_use)
+            sc = float(vr["score"])
+            sc_bal = float(vr["sc_bal"])
+            adv = float(vr["adv"])
+            fov_v = float(vr["fg_overlap"])
         else:
-            if fov > 0.45 or q_bal < -1.20 or adv < 2.30 or drift > 1.35:
-                return _store_cache(None)
+            st_v, en_v = max(0.0, st_p), min(dur_target, en_p)
+            dto = dt_use
+            drift = 0.0
+            sc, sc_bal, adv, fov_v = -10.0, -10.0, 0.0, fov_proj
 
-        ctrl_qs: List[float] = []
-        for sh in (-37.0, -21.0, 21.0, 37.0):
-            if 2.0 <= hst + dto + sh and hen + dto + sh <= dur_target - 2.0:
-                touched_wins.append((
-                    max(0, int(round((hst + dto + sh - 2.0) / FRAME_SEC))),
-                    min(T_t_len, int(round((hen + dto + sh + 2.0) / FRAME_SEC))),
-                ))
-                vc = slice_ctc_verify_clause(
-                    toks, ctx_target, channels_target, adv_target, hst + dto + sh, hen + dto + sh, 2.0,
-                    fg_mask, fg_char_mask, tids, build_tokens=False,
-                )
-                if vc["matched"]:
-                    ctrl_qs.append(float(vc["sc_bal"]) + 0.45 * float(vc["adv"]))
-        q_null = float(np.median(ctrl_qs)) if ctrl_qs else -3.5
-        gain = q_bal - q_null
+        ph_sim = _active_phoneme_sim(norm_p_home, act_home, tgt_norm_acts, hst, hen, dto, pad_steps=4) if is_sem[k] else 0.0
+        c_agree = _coop_cross_view_agreement(norm_p_home, act_home, norm_t0, act_t0, hst, hen, dt_use)
 
-        if is_sem[k]:
-            solo_clear = (sc_bal >= -4.55 and fov < 0.70 and (gain >= -0.20 or sc_bal >= -3.80))
-            qual_ok = (q_eff >= -3.60 and (gain >= 0.20 or adv >= 4.70 or (ph_s >= 0.38 and gain >= -0.25)))
-            if not (solo_clear or qual_ok):
-                return _store_cache(None)
+        # 贝叶斯单句声学对数似然比：
+        # - q_bal = sc_bal + 0.65 * adv（在远距极轻背景音 P(blank)≈0.999 拉低 sc_bal 时，
+        #   保留对 blank 不变的音素净优势 adv 判别力；零点 -3.40）；
+        # - 主视角实词遮蔽（fov_eff >= 0.35）视为信息中性 (0.0)；
+        # - 目标轨真正静默（act_tgt_frac < 0.08 且 adv < 4.2）记强负证据 (-2.5)，
+        #   而强声学活动未命中（多为主视角近麦喘息 ono=1 掩蔽）仅记轻度负证据。
+        fov_eff = max(fov_proj, fov_v) if matched else fov_proj
+        if matched:
+            q_bal = sc_bal + 0.65 * adv
+            ctc_ev = 0.60 * (q_bal + 3.40) - 0.45 * max(0.0, drift - 0.50)
+            ph_ev = 4.2 * (ph_sim - 0.24)
+            ev_raw = max(ctc_ev, ph_ev)
         else:
-            if gain < 0.30:
-                return _store_cache(None)
+            ev_raw = -2.0
+
+        if fov_eff < 0.35:
+            if act_tgt_frac < 0.08 and ph_sim < 0.18 and adv < 4.20:
+                obs_ll = -2.5
+            elif ev_raw >= 0.0:
+                obs_ll = float(min(3.0, ev_raw))
+            elif act_tgt_frac >= 0.20:
+                # 目标轨此刻有强声学活动但未命中客视角：很可能是主视角近麦喘息/音效掩蔽
+                obs_ll = float(max(-0.55, 0.35 * ev_raw))
+            else:
+                obs_ll = float(max(-2.2, ev_raw))
+        else:
+            # 主视角正在贴麦发言遮蔽客视角：若客视角依然清晰透出则给正证据，否则中性 0.0
+            if ev_raw > 0.35 and (ph_sim >= 0.28 or (matched and sc_bal >= -3.20 and adv >= 3.60)):
+                obs_ll = float(min(1.5, ev_raw * (1.0 - 0.5 * fov_eff)))
+            else:
+                obs_ll = 0.0
 
         res = {
-            "k": k, "ci": ci, "r_idx": r_idx, "dt_used": float(dt_use), "is_cov": is_cov,
-            "st": st_v, "en": en_v, "hmid": hmid, "dt": dto, "sc": sc, "sc_bal": sc_bal,
-            "adv": adv, "dur_ratio": dur_ratio, "q": q_eff, "gain": gain, "fg_ov": fov,
-            "ph_sim": ph_s, "is_sem": bool(is_sem[k]),
+            "k": k, "ci": ci, "dt_used": dt_use, "dt": dto, "drift": drift,
+            "st_p": max(0.0, st_p), "en_p": min(dur_target, en_p),
+            "st_v": st_v, "en_v": en_v, "matched": matched,
+            "sc": sc, "sc_bal": sc_bal, "adv": adv,
+            "fov": fov_eff, "ph_sim": ph_sim, "c_agree": c_agree,
+            "obs_ll": obs_ll, "is_sem": bool(is_sem[k]),
         }
-        return _store_cache(res)
+        if eval_cache is not None and fg_changed_cs is None:
+            eval_cache[ckey] = (res, touched_wins)
+        return res
 
-    cands_by_k_r: Dict[Tuple[int, int], Dict[str, Any]] = {}
-    for k, ci in enumerate(c_away):
-        hst, hen = float(home_times[k, 0]), float(home_times[k, 1])
-        if hen <= hst:
-            continue
-        for r_idx, is_cov in local_r_lists[k]:
-            it = _eval_at_dt(k, ci, hst, hen, cand_dt_pool[r_idx], r_idx, is_cov)
-            if it is not None:
-                cands_by_k_r[(k, r_idx)] = it
-
-    strong_hits = {(k, r): it for (k, r), it in cands_by_k_r.items() if it["is_sem"] and it["q"] >= -2.50}
-    for k, ci in enumerate(c_away):
-        hst, hen = float(home_times[k, 0]), float(home_times[k, 1])
-        if hen <= hst:
-            continue
-        hmid = 0.5 * (hst + hen)
-        for r_idx, is_cov in local_r_lists[k]:
-            dt_cand = cand_dt_pool[r_idx]
-            neigh_dts = [
-                strong_hits[(j, r_idx)]["dt"]
-                for j in range(max(0, k - 10), min(n_c, k + 11))
-                if (j, r_idx) in strong_hits
-                and abs(strong_hits[(j, r_idx)]["hmid"] - hmid) <= 45.0
-                and abs(strong_hits[(j, r_idx)]["dt"] - dt_cand) <= 2.0
-            ]
-            if len(neigh_dts) < 2:
-                continue
-            dt_loc = float(np.median(neigh_dts))
-            if abs(dt_loc - dt_cand) <= 0.25 or abs(dt_loc - dt_cand) > 2.0:
-                continue
-            it_loc = _eval_at_dt(k, ci, hst, hen, dt_loc, r_idx, is_cov)
-            if it_loc is not None:
-                it_prev = cands_by_k_r.get((k, r_idx))
-                if it_prev is None or it_loc["q"] >= (it_prev["q"] - 0.1):
-                    cands_by_k_r[(k, r_idx)] = it_loc
-
-    def _chrono_ok(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
-        if not (a["st"] + 0.06 <= b["st"] and a["en"] <= b["en"] + 0.15):
-            return False
-        ov = min(a["en"], b["en"]) - max(a["st"], b["st"])
-        if ov <= 0.0:
-            return True
-        min_dur = max(0.10, min(a["en"] - a["st"], b["en"] - b["st"]))
-        return ov <= 0.50 * min_dur
-
-    def _dedup_and_lis(items: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        if not items:
-            return []
-        best_unique: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
-        for it in items:
-            key = (it["k"], round(it["st"] * 20.0), round(it["en"] * 20.0))
-            prev = best_unique.get(key)
-            if prev is None or it["q"] > prev["q"]:
-                best_unique[key] = it
-        cand_list = sorted(best_unique.values(), key=lambda x: (x["k"], x["st"], x["r_idx"]))
-        m_p = len(cand_list)
-        w_base = np.zeros(m_p, dtype=np.float64)
-        for i, it in enumerate(cand_list):
-            w_base[i] = max(0.5, float(len(clause_tid_seqs[it["ci"]]))) + min(0.9, 0.10 * max(0.0, 5.0 + it["q"]))
-        dp_w = w_base.copy()
-        dp_bp = np.full(m_p, -1, dtype=np.int32)
-        for i in range(m_p):
-            for j in range(i):
-                if (
-                    cand_list[j]["k"] < cand_list[i]["k"]
-                    and _chrono_ok(cand_list[j], cand_list[i])
-                    and dp_w[j] + w_base[i] > dp_w[i]
-                ):
-                    dp_w[i], dp_bp[i] = dp_w[j] + w_base[i], j
-        chosen_idx: List[int] = []
-        cm = int(np.argmax(dp_w))
-        while cm >= 0:
-            chosen_idx.append(cm)
-            cm = int(dp_bp[cm])
-        chosen_idx.reverse()
-        return [cand_list[i] for i in chosen_idx]
-
-    kept_sem_raw = _dedup_and_lis([it for it in cands_by_k_r.values() if it["is_sem"]])
-    # ── P0-2: 客视角段级/滑窗存在密度门控 + 孤立碎词防幽灵 ───────────────────
-    # 当某客视角大段命中密度极低（如不在场/完全隔音段里零星碰瓷 3~5 句）且无局部集群支撑时，整段抑制。
-    sem_ks_all = [k for k in range(n_c) if is_sem[k] and home_times[k, 1] > home_times[k, 0]]
-    sem_k_to_pos = {k: idx for idx, k in enumerate(sem_ks_all)}
-    hit_k_map = {it["k"]: it for it in kept_sem_raw}
-
-    def _is_strong_sync_anchor(it_x: Dict[str, Any]) -> bool:
-        dr = abs(float(it_x["dt"]) - float(it_x["dt_used"]))
-        return dr <= 0.90 and (float(it_x["ph_sim"]) >= 0.30 or float(it_x["sc_bal"]) >= -2.60)
-
-    kept_sem: List[Dict[str, Any]] = []
-    for idx_k, it in enumerate(kept_sem_raw):
-        n_tids = len(clause_tid_seqs[it["ci"]])
-        prev_gap = (it["st"] - kept_sem_raw[idx_k - 1]["en"]) if idx_k > 0 else 999.0
-        next_gap = (kept_sem_raw[idx_k + 1]["st"] - it["en"]) if idx_k + 1 < len(kept_sem_raw) else 999.0
-        isolated_6s = (prev_gap > 6.0 and next_gap > 6.0)
-        has_cluster_12s = (prev_gap <= 12.0 or next_gap <= 12.0)
-
-        # 标准 4：定宽对称滑窗“强同源锚点”密度门控（25 实词句窗内无 >=2 个强同步锚点且密度 < 16% -> 整段抑制）
-        pos_s = sem_k_to_pos.get(it["k"], -1)
-        if pos_s >= 0:
-            n_sem_all = len(sem_ks_all)
-            lo_p = max(0, min(pos_s - 12, n_sem_all - 25))
-            hi_p = min(n_sem_all, lo_p + 25)
-            hmid_cur = it["hmid"]
-            win_ks = [
-                sem_ks_all[p] for p in range(lo_p, hi_p)
-                if abs(0.5 * (float(home_times[sem_ks_all[p], 0]) + float(home_times[sem_ks_all[p], 1])) - hmid_cur) <= 120.0
-            ]
-            win_tot = len(win_ks)
-            win_items = [hit_k_map[wk] for wk in win_ks if wk in hit_k_map]
-            win_hits = len(win_items)
-            win_strong_sync = sum(1 for wi in win_items if _is_strong_sync_anchor(wi))
-            density = (win_hits / float(win_tot)) if win_tot > 0 else 1.0
-            is_ultra_clear_solo = (it["sc_bal"] >= -1.85 and it["fg_ov"] < 0.15 and it["gain"] >= 1.40)
-            if win_tot >= 12 and density < 0.16 and (win_strong_sync < 2 or not has_cluster_12s):
-                if not is_ultra_clear_solo:
-                    continue
-
-        if isolated_6s:
-            if n_tids <= 4 and not (it["sc_bal"] >= -2.40 and it["fg_ov"] < 0.20):
-                continue
-            if n_tids <= 6 and it["fg_ov"] >= 0.45 and it["sc_bal"] < -2.60:
-                continue
-        kept_sem.append(it)
-
-    # ── P0-1: 客视角行级连坐 / 整句补全（消除断肢残句，如「他の人の……」「ただの……」「目で……」）──
-    rescued_map: Dict[int, Tuple[float, float, float]] = {}  # ci -> (st_proj, en_proj, dt_line)
-    if is_final_pass and line_group is not None and kept_sem:
-        lg_to_ks: Dict[int, List[int]] = {}
-        for k, ci in enumerate(c_away):
-            if is_sem[k] and home_times[k, 1] > home_times[k, 0] and ci < len(line_group):
-                lg_to_ks.setdefault(int(line_group[ci]), []).append(k)
-        kept_by_lg: Dict[int, List[Dict[str, Any]]] = {}
-        for it in kept_sem:
-            ci = it["ci"]
-            if ci < len(line_group):
-                kept_by_lg.setdefault(int(line_group[ci]), []).append(it)
-
-        drop_cis: set = set()
-        # 已有保留句的时间顺序索引（用于投影单调性检查）
-        kept_by_k = {it["k"]: it for it in kept_sem}
-        kept_ks_sorted = sorted(kept_by_k.keys())
-
-        for lg_id, lg_ks in lg_to_ks.items():
-            hits_lg = kept_by_lg.get(lg_id)
-            if not hits_lg or len(lg_ks) < 2:
-                continue
-            tot_tids_lg = sum(len(clause_tid_seqs[c_away[k]]) for k in lg_ks)
-            hit_tids_lg = sum(len(clause_tid_seqs[it["ci"]]) for it in hits_lg)
-            hit_ratio = hit_tids_lg / max(1.0, float(tot_tids_lg))
-            best_q = max(float(it["q"]) for it in hits_lg)
-            best_sc = max(float(it["sc_bal"]) for it in hits_lg)
-            min_drift_lg = min(abs(float(it["dt"]) - float(it["dt_used"])) for it in hits_lg)
-            dt_line = float(np.median([float(it["dt"]) for it in hits_lg]))
-
-            # 标准 3：严控整句补全锚点（必须至少含 1 个低漂移 <= 0.95s 的可靠锚点，杜绝烂分大漂移幽灵“买一送二”）
-            can_rescue_line = (min_drift_lg <= 0.95) and (
-                len(hits_lg) >= 2
-                or (hit_ratio >= 0.35 and best_q >= -3.10 and best_sc >= -3.80)
-                or (best_q >= -2.35 and best_sc >= -3.50)
-            )
-            if can_rescue_line:
-                hit_ks_lg = {it["k"] for it in hits_lg}
-                for km in lg_ks:
-                    if km in hit_ks_lg:
-                        continue
-                    ci_m = c_away[km]
-                    hst_m, hen_m = float(home_times[km, 0]), float(home_times[km, 1])
-                    # 必须与同行已命中子句在主视角紧邻（间隙 <= 3.5s），防跨剪辑跳切点
-                    min_hgap = min(
-                        max(0.0, max(hst_m - float(home_times[kh, 1]), float(home_times[kh, 0]) - hen_m))
-                        for kh in hit_ks_lg
-                    )
-                    if min_hgap > 3.5:
-                        continue
-                    st_p, en_p = hst_m + dt_line, hen_m + dt_line
-                    if st_p < -0.10 or en_p > dur_target + 0.15 or en_p <= st_p + 0.05:
-                        continue
-                    st_p = max(0.0, st_p)
-                    en_p = min(dur_target, en_p)
-                    # 检查与前后保留句不倒序
-                    prev_ks = [pk for pk in kept_ks_sorted if pk < km]
-                    next_ks = [nk for nk in kept_ks_sorted if nk > km]
-                    if prev_ks and st_p < kept_by_k[prev_ks[-1]]["st"] + 0.03:
-                        continue
-                    if next_ks and st_p > kept_by_k[next_ks[0]]["st"] - 0.03:
-                        continue
-                    rescued_map[ci_m] = (st_p, en_p, dt_line)
-            else:
-                # 整句连坐放弃：一行含多子句却仅剩 1 个极短弱残词（占整行音素 < 30%），避免吐出断肢废词
-                if len(hits_lg) == 1 and len(clause_tid_seqs[hits_lg[0]["ci"]]) <= 5 and hit_ratio < 0.30:
-                    drop_cis.add(hits_lg[0]["ci"])
-
-        if drop_cis:
-            kept_sem = [it for it in kept_sem if it["ci"] not in drop_cis]
-
-    sfx_valid = [
-        it for it in cands_by_k_r.values()
-        if not it["is_sem"]
-        and any(abs(it["st"] - a["st"]) <= 8.0 for a in kept_sem)
-        and all(_chrono_ok(a, it) if a["k"] < it["k"] else _chrono_ok(it, a) for a in kept_sem)
+    # 按 Step 1 互斥同步段逐段解码 2 状态 AUDIBLE/MUTED HMM（不再 650s 外推；
+    # 相邻同步段交界剪辑点处允许 ±12s 过渡垫片以兼容分轨混音跨偏移交叉淡变）
+    src_bounds = [
+        (float(seg["B_st"] if sign > 0 else seg["A_st"]), float(seg["B_en"] if sign > 0 else seg["A_en"]))
+        for seg in sim_segs
     ]
-    kept_all = sorted(kept_sem + _dedup_and_lis(sfx_valid), key=lambda x: x["k"])
-    raw_hits: List[Tuple[float, float, float]] = []
-    for it in kept_all:
+    chosen_by_ci: Dict[int, Dict[str, Any]] = {}
+    for s_idx, seg in enumerate(sim_segs):
+        src_st, src_en = src_bounds[s_idx]
+        has_prev_adj = any(
+            j != s_idx and abs(src_bounds[j][1] - src_st) <= 15.0 for j in range(len(sim_segs))
+        )
+        has_next_adj = any(
+            j != s_idx and abs(src_bounds[j][0] - src_en) <= 15.0 for j in range(len(sim_segs))
+        )
+        pad_l = 12.0 if has_prev_adj else 3.0
+        pad_r = 12.0 if has_next_adj else 3.0
+        dt_use = float(sign * seg["dt_AB"])
+
+        sem_obs: List[Dict[str, Any]] = []
+        sfx_obs: List[Dict[str, Any]] = []
+        for k, ci in enumerate(c_away):
+            hst, hen = float(home_times[k, 0]), float(home_times[k, 1])
+            if hen <= hst:
+                continue
+            hmid = 0.5 * (hst + hen)
+            if not (src_st - pad_l <= hmid <= src_en + pad_r):
+                continue
+            ob = _observe_clause(k, ci, hst, hen, dt_use)
+            if ob is None:
+                continue
+            if ob["is_sem"]:
+                sem_obs.append(ob)
+            else:
+                sfx_obs.append(ob)
+
+        if not sem_obs:
+            continue
+
+        obs_lls = [o["obs_ll"] for o in sem_obs]
+        gaps = [0.0] + [
+            max(0.0, float(home_times[sem_obs[i]["k"], 0]) - float(home_times[sem_obs[i - 1]["k"], 1]))
+            for i in range(1, len(sem_obs))
+        ]
+        audible_flags = _decode_audible_hmm(obs_lls, gaps)
+        audible_sem = [o for o, ok in zip(sem_obs, audible_flags) if ok]
+        if not audible_sem:
+            continue
+
+        for o in audible_sem:
+            prev = chosen_by_ci.get(o["ci"])
+            if prev is None or o["obs_ll"] > prev["obs_ll"]:
+                chosen_by_ci[o["ci"]] = o
+
+        # 纯拟声句：仅在可听实词语境 ±8s 内、无前景遮蔽且窄窗高置信直出时保留，不刷背景喘息
+        for o in sfx_obs:
+            if (
+                o["matched"]
+                and o["fov"] < 0.30
+                and o["sc_bal"] >= -2.50
+                and o["adv"] >= 3.20
+                and any(abs(o["st_p"] - a["st_p"]) <= 8.0 for a in audible_sem)
+            ):
+                prev = chosen_by_ci.get(o["ci"])
+                if prev is None or o["sc_bal"] > prev["sc_bal"]:
+                    chosen_by_ci[o["ci"]] = o
+
+    kept_all = sorted(chosen_by_ci.values(), key=lambda x: x["k"])
+    raw_hits: List[Tuple[float, float, float, float]] = []
+
+    def _project_from_home(ci_p: int, dt_val: float) -> Optional[List[Dict[str, Any]]]:
+        src_toks = probe_home_spk.get(ci_p)
+        if not src_toks:
+            return None
+        proj_toks: List[Dict[str, Any]] = []
+        for r in src_toks:
+            r2 = dict(r)
+            r2["line_index"] = ci_p
+            if not r2.get("skipped") and r2.get("original_start") is not None and r2.get("original_end") is not None:
+                os_t = max(0.0, min(dur_target, float(r2["original_start"]) + dt_val))
+                oe_t = max(os_t + 0.02, min(dur_target, float(r2["original_end"]) + dt_val))
+                r2["original_start"] = os_t
+                r2["original_end"] = oe_t
+                r2["start"] = _format_time(os_t)
+                r2["end"] = _format_time(oe_t)
+            proj_toks.append(r2)
+        return proj_toks
+
+    last_en = -1.0
+    n_kept = len(kept_all)
+    for idx_it, it in enumerate(kept_all):
         ci = it["ci"]
+        hst, hen = float(home_times[it["k"], 0]), float(home_times[it["k"], 1])
+        dt_use = float(it["dt_used"])
+        next_st_bound = (
+            float(kept_all[idx_it + 1]["st_p"]) + 0.25
+            if idx_it + 1 < n_kept and abs(float(kept_all[idx_it + 1]["dt_used"]) - dt_use) <= 1.0
+            else dur_target + 1.0
+        )
+        use_ctc_refine = (
+            it["matched"]
+            and it["fov"] < 0.35
+            and it["drift"] <= 1.35
+            and it["sc_bal"] >= -3.60
+        )
         if is_final_pass:
-            hst, hen = float(home_times[it["k"], 0]), float(home_times[it["k"], 1])
-            pad = (3.5 if len(clause_tid_seqs[ci]) > 4 else 2.2) if it["is_sem"] else 1.8
+            tok_out: Optional[List[Dict[str, Any]]] = None
+            if use_ctc_refine:
+                pad = 1.40 if it["is_sem"] else 0.80
+                vr_tok = slice_ctc_verify_clause(
+                    toks_all[ci], ctx_target, channels_target, adv_target,
+                    hst + dt_use, hen + dt_use, pad, fg_mask, fg_char_mask,
+                    clause_tid_seqs[ci], build_tokens=True,
+                )
+                if vr_tok["matched"]:
+                    cand_tok = []
+                    for r in vr_tok["tokens"]:
+                        r2 = dict(r)
+                        r2["line_index"] = ci
+                        cand_tok.append(r2)
+                    inf_c = _clause_summary(cand_tok)
+                    # 若窄窗精修越界挤占前后相邻可听句，则安全回退到精确 HOME+Δt 投影
+                    if (
+                        not inf_c["skipped"]
+                        and inf_c["st"] >= last_en - 0.25
+                        and inf_c["en"] <= next_st_bound
+                    ):
+                        tok_out = cand_tok
+            if tok_out is None:
+                tok_out = _project_from_home(ci, dt_use)
+            if tok_out is not None:
+                inf_o = _clause_summary(tok_out)
+                if not inf_o["skipped"] and inf_o["st"] >= last_en - 0.25:
+                    out_map[ci] = tok_out
+                    last_en = max(last_en, float(inf_o["en"]))
+
+        # Step 3 Pass-1：仅把具有直接正向声学支撑的实词锚点喂给主视角碰撞修复
+        if it["is_sem"] and it["matched"] and it["obs_ll"] > 0.25:
+            raw_hits.append((it["st_v"], it["en_v"], it["sc"], it["c_agree"]))
+
+    return out_map, raw_hits
+
+
+# ══════════════════════════════════════════════════════════════════════════
+#  4B. 准确率优先 Utterance-HMM 客视角投影 (Precision-First Utterance-HMM)
+# ══════════════════════════════════════════════════════════════════════════
+
+def _make_skipped_clause_tokens(toks: Sequence[str], ci: int) -> List[Dict[str, Any]]:
+    return [
+        {"token": t, "score": 0.0, "skipped": True, "ono_skipped": True, "line_index": ci}
+        for t in toks
+    ]
+
+
+def _project_clause_tokens(
+    src_toks: Optional[Sequence[Dict[str, Any]]],
+    ci: int,
+    dt_val: float,
+    dur_target: float,
+) -> Optional[List[Dict[str, Any]]]:
+    if not src_toks:
+        return None
+    proj_toks: List[Dict[str, Any]] = []
+    for r in src_toks:
+        r2 = dict(r)
+        r2["line_index"] = ci
+        if not r2.get("skipped") and r2.get("original_start") is not None and r2.get("original_end") is not None:
+            os_t = max(0.0, min(dur_target, float(r2["original_start"]) + dt_val))
+            oe_t = max(os_t + 0.02, min(dur_target, float(r2["original_end"]) + dt_val))
+            r2["original_start"] = os_t
+            r2["original_end"] = oe_t
+            r2["start"] = _format_time(os_t)
+            r2["end"] = _format_time(oe_t)
+        proj_toks.append(r2)
+    return proj_toks
+
+
+def group_clauses_into_utterances(
+    sem_list: Sequence[Tuple[int, float, float]],
+    line_group: Sequence[int],
+    max_pause_sec: float = 0.85,
+    max_utt_sec: float = 6.0,
+) -> List[List[int]]:
+    """将连续语义子句合并为自然呼吸语段（Utterance），消除短句边界误砍与单句吞并。"""
+    if not sem_list:
+        return []
+    utts: List[List[int]] = [[0]]
+    u_st = float(sem_list[0][1])
+    for k in range(1, len(sem_list)):
+        ci_p, _, hen_p = sem_list[k - 1]
+        ci_c, hst_c, hen_c = sem_list[k]
+        same_lg = (
+            ci_c < len(line_group)
+            and ci_p < len(line_group)
+            and line_group[ci_c] == line_group[ci_p]
+        )
+        pause = float(hst_c) - float(hen_p)
+        if (same_lg or pause <= max_pause_sec) and (float(hen_c) - u_st <= max_utt_sec) and pause <= 2.2:
+            utts[-1].append(k)
+        else:
+            utts.append([k])
+            u_st = float(hst_c)
+    return utts
+
+
+def project_away_speaker_utterance_hmm(
+    c_away: Sequence[int],
+    probe_home_spk: Dict[int, List[Dict[str, Any]]],
+    segs_spk: Sequence[Dict[str, Any]],
+    H_hyb: np.ndarray,
+    H_1hot: np.ndarray,
+    F_tgts: Sequence[torch.Tensor],
+    F_tgts_sq: Sequence[torch.Tensor],
+    n_fft: int,
+    ctx_target: Dict[str, Any],
+    channels_target: Sequence[np.ndarray],
+    adv_target: np.ndarray,
+    norm_p_home: np.ndarray,
+    act_home: np.ndarray,
+    norm_t0: np.ndarray,
+    act_t0: np.ndarray,
+    fg_mask: np.ndarray,
+    fg_char_mask: np.ndarray,
+    toks_all: Sequence[Sequence[str]],
+    onos_all: Sequence[int],
+    surfaces_all: Sequence[str],
+    clause_tid_seqs: Dict[int, List[int]],
+    line_group: Sequence[int],
+    is_final_pass: bool = True,
+    exclude_clauses: Optional[Sequence[int]] = None,
+    zero_cross: float = 0.85,
+    llr_scale: float = 1.25,
+    trans_pen: float = 1.4,
+    switch_seg_pen: float = 1.4,
+    boundary_prior: float = -0.7,
+    min_run_peak_z: float = 1.80,
+    min_single_z: float = 2.00,
+    tol_f: int = 3,
+    max_gap_sec: float = 45.0,
+    borderline_out: Optional[List[Dict[str, Any]]] = None,
+) -> Tuple[Dict[int, List[Dict[str, Any]]], List[Tuple[float, float, float, float]]]:
+    """准确率优先整句级多段联合 HMM 客视角投影：
+    - 基于每角色平滑局部偏移曲线 dt_curve(t) 与窄容差（±60ms）后最大池化校准 FFT 双模板 Z_utt；
+    - 统一 (1 + S) 状态对称 Viterbi + 边界负句修剪 + 连续段主锚峰确认（杜绝低分孤立幽灵岛）；
+    - 单说话人目标时间轴排他（彻底消除同角色跨段重叠双字幕）；
+    - 段内局部单调性 + 紧 CTC 微调（pad=0.50s, drift<=0.40s）。
+    """
+    tok_dict = _get_tokenizer_dict(ctx_target)
+    T_t = int(channels_target[0].shape[0])
+    dur_t = float(T_t) * FRAME_SEC
+    out_map: Dict[int, List[Dict[str, Any]]] = {
+        ci: _make_skipped_clause_tokens(toks_all[ci], ci) for ci in c_away
+    }
+    ex_set = set(exclude_clauses or ())
+    if not segs_spk or not c_away:
+        return out_map, []
+
+    sem_list: List[Tuple[int, float, float]] = []
+    sfx_list: List[Tuple[int, float, float]] = []
+    for ci in c_away:
+        if ci in ex_set:
+            continue
+        tids = clause_tid_seqs[ci]
+        toks = toks_all[ci]
+        inf_h = _clause_summary(probe_home_spk.get(ci, []))
+        if inf_h["skipped"] or not tids or float(inf_h["en"]) <= float(inf_h["st"]):
+            continue
+        hst, hen = float(inf_h["st"]), float(inf_h["en"])
+        surf = surfaces_all[ci] if ci < len(surfaces_all) else "".join(toks)
+        is_sfx = _is_pure_sfx_clause(surf, toks, tok_dict=tok_dict)
+        if onos_all[ci] == 0 and not is_sfx and len(tids) >= 2:
+            sem_list.append((ci, hst, hen))
+        else:
+            sfx_list.append((ci, hst, hen))
+    if not sem_list:
+        return out_map, []
+
+    sem_list.sort(key=lambda x: x[1])
+    units = group_clauses_into_utterances(sem_list, line_group, max_pause_sec=0.85, max_utt_sec=6.0)
+    U = len(units)
+    u_bounds = [(sem_list[uk[0]][1], sem_list[uk[-1]][2]) for uk in units]
+    segs_s = sorted(segs_spk, key=lambda s: float(s["src_st"]))
+    S = len(segs_s)
+
+    hsq_h = np.sum(H_hyb**2, axis=1).astype(np.float32)
+    hsq_1 = np.sum(H_1hot**2, axis=1).astype(np.float32)
+
+    E_mat = np.full((U, S + 1), -1e6, dtype=np.float64)
+    E_mat[:, 0] = 0.0
+    obs_info: Dict[Tuple[int, int], Dict[str, Any]] = {}
+
+    for s_idx, seg in enumerate(segs_s):
+        src_st, src_en = float(seg["src_st"]), float(seg["src_en"])
+        has_p = any(j != s_idx and abs(float(segs_s[j]["src_en"]) - src_st) <= 30.0 for j in range(S))
+        has_n = any(j != s_idx and abs(float(segs_s[j]["src_st"]) - src_en) <= 30.0 for j in range(S))
+        pad_l = 12.0 if has_p else 22.0
+        pad_r = 12.0 if has_n else 22.0
+
+        c_us: List[int] = []
+        c_sp: List[Tuple[int, int]] = []
+        c_dts: List[float] = []
+        for u_i, (ust, uen) in enumerate(u_bounds):
+            umid = 0.5 * (ust + uen)
+            if not (src_st - pad_l <= umid <= src_en + pad_r):
+                continue
+            dt_loc = eval_dt_curve(seg, umid)
+            if ust + dt_loc < -0.25 or uen + dt_loc > dur_t + 0.25 or uen <= ust + 0.04:
+                continue
+            c_us.append(u_i)
+            c_sp.append((max(0, int(round(ust / FRAME_SEC))), min(int(H_hyb.shape[0]), int(round(uen / FRAME_SEC)))))
+            c_dts.append(dt_loc)
+        if not c_us:
+            continue
+
+        zhs = batch_utterance_local_dt_z_fft(H_hyb, hsq_h, F_tgts, F_tgts_sq, T_t, n_fft, c_sp, c_dts, tol_f=tol_f)
+        z1s = batch_utterance_local_dt_z_fft(H_1hot, hsq_1, F_tgts, F_tgts_sq, T_t, n_fft, c_sp, c_dts, tol_f=tol_f)
+        for idx_c, u_i in enumerate(c_us):
+            ust, uen = u_bounds[u_i]
+            dt_loc = c_dts[idx_c]
+            st_p, en_p = ust + dt_loc, uen + dt_loc
+            ft0 = max(0, min(T_t - 1, int(round(st_p / FRAME_SEC))))
+            ft1 = max(ft0 + 1, min(T_t, int(round(en_p / FRAME_SEC))))
+            fov = float(np.mean(fg_mask[ft0:ft1])) if fg_mask is not None else 0.0
+            zh, z1 = float(zhs[idx_c]), float(z1s[idx_c])
+            ze = 0.60 * zh + 0.40 * z1
+            raw_llr = llr_scale * (ze - zero_cross)
+            if fov < 0.40:
+                obs_ll = float(np.clip(raw_llr, -2.5, 4.0))
+            else:
+                obs_ll = float(min(2.0, raw_llr * (1.0 - 0.40 * fov))) if ze >= zero_cross + 0.80 else 0.0
+            E_mat[u_i, s_idx + 1] = obs_ll
+            obs_info[(u_i, s_idx + 1)] = {
+                "dt": dt_loc,
+                "st_p": max(0.0, st_p),
+                "en_p": min(dur_t, en_p),
+                "fov": fov,
+                "z_h": zh,
+                "z_1": z1,
+                "z_eff": ze,
+                "obs_ll": obs_ll,
+                "seg_zc": float(seg.get("z_coh", 6.0)),
+            }
+
+    # 统一 (1 + S) 状态对称 Viterbi
+    u_gaps = [0.0] + [max(0.0, u_bounds[i][0] - u_bounds[i - 1][1]) for i in range(1, U)]
+    states = np.zeros(U, dtype=np.int32)
+    i0 = 0
+    while i0 < U:
+        i1 = i0 + 1
+        while i1 < U and u_gaps[i1] <= max_gap_sec:
+            i1 += 1
+        m = i1 - i0
+        dp = np.full((m, S + 1), -1e12, dtype=np.float64)
+        bpa = np.zeros((m, S + 1), dtype=np.int32)
+        dp[0, 0] = 0.0
+        for s in range(1, S + 1):
+            if E_mat[i0, s] > -1e5:
+                dp[0, s] = boundary_prior + E_mat[i0, s]
+        for j in range(1, m):
+            prev = dp[j - 1]
+            tp_e = trans_pen * max(0.60, 1.0 - 0.03 * max(0.0, u_gaps[i0 + j] - 3.0))
+            for s in range(S + 1):
+                if E_mat[i0 + j, s] <= -1e5:
+                    continue
+                bv, bpi = -1e18, 0
+                for p in range(S + 1):
+                    if prev[p] <= -1e11:
+                        continue
+                    pen = 0.0 if p == s else (tp_e if (p == 0 or s == 0) else switch_seg_pen)
+                    if prev[p] - pen > bv:
+                        bv, bpi = float(prev[p]) - pen, p
+                dp[j, s] = bv + E_mat[i0 + j, s]
+                bpa[j, s] = bpi
+        ts_end = dp[m - 1].copy()
+        for s in range(1, S + 1):
+            if ts_end[s] > -1e11:
+                ts_end[s] += boundary_prior
+        st = int(np.argmax(ts_end))
+        for j in range(m - 1, -1, -1):
+            states[i0 + j] = st
+            st = int(bpa[j, st])
+        i0 = i1
+
+    # 边界负句修剪 + 连续段主锚峰确认（Precision-First）
+    runs: List[List[Tuple[int, int, Dict[str, Any]]]] = []
+    u = 0
+    while u < U:
+        st_s = int(states[u])
+        if st_s == 0:
+            u += 1
+            continue
+        u0 = u
+        while u < U and int(states[u]) == st_s:
+            u += 1
+        u1 = u - 1
+        a, b = u0, u1
+        while a <= b and (a, st_s) in obs_info and obs_info[(a, st_s)]["fov"] < 0.35 and obs_info[(a, st_s)]["obs_ll"] < 0.0:
+            states[a] = 0
+            a += 1
+        while b >= a and (b, st_s) in obs_info and obs_info[(b, st_s)]["fov"] < 0.35 and obs_info[(b, st_s)]["obs_ll"] < 0.0:
+            states[b] = 0
+            b -= 1
+        if a > b:
+            continue
+        cr = [(ui, st_s, obs_info[(ui, st_s)]) for ui in range(a, b + 1) if (ui, st_s) in obs_info]
+        if not cr:
+            continue
+        rmax = max(x[2]["z_eff"] for x in cr)
+        req_z = min_single_z if len(cr) == 1 else min_run_peak_z
+        if rmax < req_z:
+            for ui in range(a, b + 1):
+                states[ui] = 0
+            continue
+        runs.append(cr)
+
+    # 单说话人目标时间轴排他
+    sup_us: set = set()
+    for i in range(len(runs)):
+        ti0 = min(x[2]["st_p"] for x in runs[i])
+        ti1 = max(x[2]["en_p"] for x in runs[i])
+        for j in range(i + 1, len(runs)):
+            if runs[i][0][1] == runs[j][0][1]:
+                continue
+            tj0 = min(x[2]["st_p"] for x in runs[j])
+            tj1 = max(x[2]["en_p"] for x in runs[j])
+            ov0, ov1 = max(ti0, tj0), min(ti1, tj1)
+            if ov1 - ov0 < 0.5:
+                continue
+            in_i = [x for x in runs[i] if x[2]["en_p"] >= ov0 - 1.0 and x[2]["st_p"] <= ov1 + 1.0]
+            in_j = [x for x in runs[j] if x[2]["en_p"] >= ov0 - 1.0 and x[2]["st_p"] <= ov1 + 1.0]
+            si = sum(max(0.0, x[2]["z_eff"]) for x in in_i) + 0.5 * runs[i][0][2]["seg_zc"]
+            sj = sum(max(0.0, x[2]["z_eff"]) for x in in_j) + 0.5 * runs[j][0][2]["seg_zc"]
+            for x in (in_j if si >= sj else in_i):
+                sup_us.add(x[0])
+
+    kept_items: List[Dict[str, Any]] = []
+    for u_i in range(U):
+        st_s = int(states[u_i])
+        if st_s <= 0 or u_i in sup_us or (u_i, st_s) not in obs_info:
+            continue
+        ob = obs_info[(u_i, st_s)]
+        dt_loc = float(ob["dt"])
+        for k in units[u_i]:
+            ci, hst, hen = sem_list[k]
+            st_p, en_p = max(0.0, hst + dt_loc), min(dur_t, hen + dt_loc)
+            if en_p <= st_p + 0.04:
+                continue
+            ft0 = max(0, min(T_t - 1, int(round(st_p / FRAME_SEC))))
+            ft1 = max(ft0 + 1, min(T_t, int(round(en_p / FRAME_SEC))))
+            fov_c = float(np.mean(fg_mask[ft0:ft1])) if fg_mask is not None else 0.0
+            kept_items.append({
+                "ci": ci, "hst": hst, "hen": hen, "dt": dt_loc,
+                "st_p": st_p, "en_p": en_p, "fov": fov_c,
+                "seg_s": st_s, "is_sem": True, "z_eff": float(ob["z_eff"]),
+            })
+
+    # 纯拟声句：仅在最终输出时、紧邻可听实词锚点 ±8s 内且无前景遮蔽高置信保留
+    if is_final_pass and kept_items:
+        sem_anchors = list(kept_items)
+        for ci, hst, hen in sfx_list:
+            hmid = 0.5 * (hst + hen)
+            best_a = None
+            best_dist = 8.0
+            for it in sem_anchors:
+                d = abs(0.5 * (it["hst"] + it["hen"]) - hmid)
+                if d <= best_dist:
+                    best_dist = d
+                    best_a = it
+            if best_a is None:
+                continue
+            dt_use = float(best_a["dt"])
+            st_p, en_p = hst + dt_use, hen + dt_use
+            if st_p < 0.0 or en_p > dur_t or en_p <= st_p + 0.04:
+                continue
+            ft0 = max(0, min(T_t - 1, int(round(st_p / FRAME_SEC))))
+            ft1 = max(ft0 + 1, min(T_t, int(round(en_p / FRAME_SEC))))
+            if fg_mask is not None and float(np.mean(fg_mask[ft0:ft1])) >= 0.30:
+                continue
+            vr = slice_ctc_verify_clause(
+                toks_all[ci], ctx_target, channels_target, adv_target,
+                st_p, en_p, 0.50, fg_mask, fg_char_mask, clause_tid_seqs[ci], build_tokens=False,
+            )
+            if vr["matched"] and float(vr["sc_bal"]) >= -2.50 and float(vr["adv"]) >= 3.20:
+                kept_items.append({
+                    "ci": ci, "hst": hst, "hen": hen, "dt": dt_use,
+                    "st_p": st_p, "en_p": en_p, "fov": float(vr["fg_overlap"]),
+                    "seg_s": int(best_a["seg_s"]), "is_sem": False, "z_eff": 2.0,
+                })
+
+    kept_items.sort(key=lambda x: x["hst"])
+    raw_hits: List[Tuple[float, float, float, float]] = []
+
+    n_k = len(kept_items)
+    seg_last_en = -1.0
+    prev_seg = -1
+    for idx_it, it in enumerate(kept_items):
+        ci = int(it["ci"])
+        seg_s = int(it["seg_s"])
+        if seg_s != prev_seg:
+            seg_last_en = -1.0
+            prev_seg = seg_s
+        dt_use = float(it["dt"])
+
+        if not is_final_pass:
+            # Pass-1（供 Step 3 refine_home_segments 使用）：仅导出高置信无遮蔽实词锚点
+            if it["is_sem"] and it["z_eff"] >= zero_cross + 0.50 and it["fov"] < 0.35:
+                c_agree = _coop_cross_view_agreement(
+                    norm_p_home, act_home, norm_t0, act_t0, it["hst"], it["hen"], dt_use
+                )
+                raw_hits.append((float(it["st_p"]), float(it["en_p"]), -2.0, float(c_agree)))
+            continue
+
+        next_st_bound = (
+            float(kept_items[idx_it + 1]["st_p"]) + 0.20
+            if idx_it + 1 < n_k and int(kept_items[idx_it + 1]["seg_s"]) == seg_s
+            else dur_t + 1.0
+        )
+        tok_out: Optional[List[Dict[str, Any]]] = None
+        if it["fov"] < 0.30:
             vr_tok = slice_ctc_verify_clause(
                 toks_all[ci], ctx_target, channels_target, adv_target,
-                hst + it["dt_used"], hen + it["dt_used"], pad, fg_mask, fg_char_mask,
-                clause_tid_seqs[ci], build_tokens=True,
+                it["hst"] + dt_use, it["hen"] + dt_use, 0.50,
+                fg_mask, fg_char_mask, clause_tid_seqs[ci], build_tokens=True,
             )
-            if vr_tok["matched"]:
-                tok_out = []
-                for r in vr_tok["tokens"]:
-                    r2 = dict(r)
-                    r2["line_index"] = ci
-                    tok_out.append(r2)
+            if vr_tok["matched"] and float(vr_tok["sc_bal"]) >= -3.40:
+                dr = abs(
+                    0.5 * (float(vr_tok["start_sec"]) + float(vr_tok["end_sec"]))
+                    - 0.5 * (float(it["st_p"]) + float(it["en_p"]))
+                )
+                if dr <= 0.40:
+                    cand = [dict(r, line_index=ci) for r in vr_tok["tokens"]]
+                    inf_c = _clause_summary(cand)
+                    if not inf_c["skipped"] and float(inf_c["st"]) >= seg_last_en - 0.20 and float(inf_c["en"]) <= next_st_bound:
+                        tok_out = cand
+        if tok_out is None:
+            tok_out = _project_clause_tokens(probe_home_spk.get(ci), ci, dt_use, dur_t)
+        if tok_out is not None:
+            inf_o = _clause_summary(tok_out)
+            if not inf_o["skipped"] and float(inf_o["st"]) >= seg_last_en - 0.20:
                 out_map[ci] = tok_out
-        if it["is_sem"]:
-            raw_hits.append((it["st"], it["en"], it["sc"]))
+                seg_last_en = max(seg_last_en, float(inf_o["en"]))
 
-    # 将整句救回的子句按主视角精准时间戳 + dt_line 直接投影写入 out_map
-    if is_final_pass and rescued_map:
-        for ci_r, (st_p, en_p, dt_line) in rescued_map.items():
-            src_toks = probe_home_spk.get(ci_r)
-            if not src_toks:
+    # 零额外推理导出客视角灰区可疑候选（供双视角声学体检上报给 AI 定点实听）：
+    # - 仅限已验证 per_spk_dt 同步段覆盖范围内（自然 100% 排除单侧删剪/不同步独处/确定不存在区）；
+    # - 严格排除无遮蔽真静音（fov < 0.35 且 z_eff < 0.45）及与已保留同角色客视角句重叠的竞争落败项。
+    if is_final_pass and borderline_out is not None:
+        kept_away_spans: List[Tuple[float, float]] = []
+        for ci_k in out_map:
+            inf_k = _clause_summary(out_map[ci_k])
+            if not inf_k["skipped"] and float(inf_k["en"]) > float(inf_k["st"]):
+                kept_away_spans.append((float(inf_k["st"]), float(inf_k["en"])))
+
+        for u_i in range(U):
+            u_cis = [int(sem_list[k][0]) for k in units[u_i]]
+            if any(not _clause_summary(out_map[ci_u])["skipped"] for ci_u in u_cis):
                 continue
-            proj_toks: List[Dict[str, Any]] = []
-            for r in src_toks:
-                r2 = dict(r)
-                r2["line_index"] = ci_r
-                if not r2.get("skipped") and r2.get("original_start") is not None and r2.get("original_end") is not None:
-                    os_t = max(0.0, min(dur_target, float(r2["original_start"]) + dt_line))
-                    oe_t = max(os_t + 0.02, min(dur_target, float(r2["original_end"]) + dt_line))
-                    r2["original_start"] = os_t
-                    r2["original_end"] = oe_t
-                    r2["start"] = _format_time(os_t)
-                    r2["end"] = _format_time(oe_t)
-                proj_toks.append(r2)
-            out_map[ci_r] = proj_toks
+            cands_u = [obs_info[(u_i, s)] for s in range(1, S + 1) if (u_i, s) in obs_info]
+            if not cands_u:
+                continue
+            best_ob = max(cands_u, key=lambda o: float(o["z_eff"]))
+            ze = float(best_ob["z_eff"])
+            fov = float(best_ob["fov"])
+            if not ((fov < 0.35 and ze >= 0.45) or (fov >= 0.35 and ze >= 0.25)):
+                continue
+            st_p, en_p = float(best_ob["st_p"]), float(best_ob["en_p"])
+            if en_p <= st_p + 0.04:
+                continue
+            mid_p = 0.5 * (st_p + en_p)
+            if any(
+                (kst - 0.10 <= mid_p <= ken + 0.10) or (min(en_p, ken) - max(st_p, kst) >= 0.30)
+                for kst, ken in kept_away_spans
+            ):
+                continue
+            if u_i in sup_us:
+                drop_reason = "target_exclusivity"
+            elif ze >= zero_cross:
+                drop_reason = "run_peak_gate"
+            elif fov >= 0.35:
+                drop_reason = "fg_masked"
+            else:
+                drop_reason = "borderline_z"
+            borderline_out.append({
+                "clause_indices": u_cis,
+                "clause_index": u_cis[0],
+                "start": round(st_p, 2),
+                "end": round(en_p, 2),
+                "z_eff": round(ze, 2),
+                "z_h": round(float(best_ob["z_h"]), 2),
+                "z_1": round(float(best_ob["z_1"]), 2),
+                "fov": round(fov, 2),
+                "dt": round(float(best_ob["dt"]), 2),
+                "seg_z_coh": round(float(best_ob["seg_zc"]), 2),
+                "drop_reason": drop_reason,
+            })
+
     return out_map, raw_hits
+
+
+# ══════════════════════════════════════════════════════════════════════════
+#  3.5 SHARED 双视角物理同步一致性修复 (Non-Circular Dual-View SHARED Repair)
+# ══════════════════════════════════════════════════════════════════════════
+
+def _eval_dt_curve_for_segs(
+    segs: Sequence[Dict[str, Any]], t_src: float, pad: float = 8.0
+) -> Optional[Tuple[float, Dict[str, Any]]]:
+    best = None
+    best_key = (1e9, 0.0)
+    for s in segs:
+        st, en = float(s["src_st"]), float(s["src_en"])
+        if st - pad <= t_src <= en + pad:
+            dist = 0.0 if (st <= t_src <= en) else min(abs(t_src - st), abs(t_src - en))
+            key = (dist, -float(s.get("z_coh", 6.0)))
+            if best is None or key < best_key:
+                best = s
+                best_key = key
+    if best is None:
+        return None
+    return eval_dt_curve(best, t_src), best
+
+
+def _joint_realign_shared_run(
+    run_cis: List[int],
+    alignment_tokens: Sequence[Sequence[str]],
+    line_group: Sequence[int],
+    ono_clause_flags: Sequence[int],
+    clause_surfaces: Optional[Sequence[str]],
+    clause_speakers: Sequence[Any],
+    ctx_A: Dict[str, Any],
+    coop_A_np: np.ndarray,
+    coop_B_np: np.ndarray,
+    a_lo: float,
+    a_hi: float,
+    dt_AB: float,
+) -> Optional[Dict[int, Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]]]:
+    """在相邻已同步锚点之间用 0.5*(coop_A(t) + coop_B(t - dt_AB)) 对模糊闷音 SHARED 矛盾段联合重对齐。"""
+    T_A = int(coop_A_np.shape[0])
+    T_B = int(coop_B_np.shape[0])
+    dur_A = float(T_A) * FRAME_SEC
+    dur_B = float(T_B) * FRAME_SEC
+    f0 = max(0, int(round(max(0.0, a_lo) / FRAME_SEC)))
+    f1 = min(T_A, int(round(min(dur_A, a_hi) / FRAME_SEC)))
+    if f1 - f0 < 25:
+        return None
+    sh_b = int(round((-dt_AB) / FRAME_SEC))
+    fb0, fb1 = f0 + sh_b, f1 + sh_b
+    if fb0 < 0 or fb1 > T_B:
+        c0 = max(0, -fb0)
+        c1 = min(f1 - f0, T_B - fb0)
+        if c1 - c0 < 25:
+            return None
+        f0 += c0
+        f1 = f0 + (c1 - c0)
+        fb0 = f0 + sh_b
+        fb1 = f1 + sh_b
+
+    L = f1 - f0
+    em_joint = (0.5 * coop_A_np[f0:f1] + 0.5 * coop_B_np[fb0:fb1]).astype(np.float32)
+    hse_full = ctx_A.get("head_silence_end")
+    if isinstance(hse_full, np.ndarray) and len(hse_full) >= f1:
+        hse_sub = np.maximum(0, hse_full[f0:f1].astype(np.int32) - np.int32(f0))
+    else:
+        hse_sub = np.zeros(L, dtype=np.int32)
+    rms_full = ctx_A.get("mono_rms")
+    rms_sub = (
+        rms_full[f0:f1].astype(np.float32)
+        if isinstance(rms_full, np.ndarray) and len(rms_full) >= f1
+        else np.zeros(L, dtype=np.float32)
+    )
+    sfm_full = ctx_A.get("speech_frame_mask")
+    sfm_sub = sfm_full[f0:f1] if isinstance(sfm_full, np.ndarray) and len(sfm_full) >= f1 else None
+
+    sub_ctx = {
+        "emission": torch.from_numpy(em_joint).unsqueeze(0),
+        "tokenizer": ctx_A["tokenizer"],
+        "tokenizer_dict": _get_tokenizer_dict(ctx_A),
+        "blank": int(ctx_A.get("blank", 0)),
+        "ignored_classes": ctx_A.get("ignored_classes", ()),
+        "dur_sec": float(L) * FRAME_SEC,
+        "total_frames": int(L),
+        "head_silence_end": hse_sub,
+        "speech_frame_mask": sfm_sub,
+        "mono_rms": rms_sub,
+        "mono_floor": float(ctx_A.get("mono_floor", -60.0)),
+    }
+    res = _align_subset_clauses(
+        sub_indices=run_cis,
+        alignment_tokens=alignment_tokens,
+        line_group=list(line_group),
+        ono_clause_flags=list(ono_clause_flags),
+        enable_silence_snap=False,
+        acoustic_ctx=sub_ctx,
+        custom_emission_2d=torch.from_numpy(em_joint),
+        enable_ono_skip=False,
+        enable_word_skip=False,
+        clause_surfaces=clause_surfaces,
+        clause_speakers=list(clause_speakers),
+    )
+    t_off_A = float(f0) * FRAME_SEC
+    out: Dict[int, Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]] = {}
+    for ci in run_cis:
+        toks_r = res.get(ci)
+        if not toks_r:
+            continue
+        inf = _clause_summary(toks_r)
+        if inf["skipped"] or float(inf["en"]) <= float(inf["st"]) + 0.03:
+            continue
+        toks_A = _project_clause_tokens(toks_r, ci, t_off_A, dur_A)
+        toks_B = _project_clause_tokens(toks_r, ci, t_off_A - dt_AB, dur_B)
+        if toks_A is not None and toks_B is not None:
+            out[ci] = (toks_A, toks_B)
+    return out if out else None
+
+
+def repair_shared_synchrony(
+    spk_to_clauses: Dict[str, List[int]],
+    spk_sides: Dict[str, List[Optional[str]]],
+    refined_A: Dict[str, Dict[int, List[Dict[str, Any]]]],
+    refined_B: Dict[str, Dict[int, List[Dict[str, Any]]]],
+    per_spk_dt: Dict[Tuple[str, str], List[Dict[str, Any]]],
+    per_spk_fft: Dict[Tuple[str, str], Tuple[np.ndarray, np.ndarray, List[torch.Tensor], List[torch.Tensor], int]],
+    ctx_A: Dict[str, Any],
+    ctx_B: Dict[str, Any],
+    ch_A: Sequence[np.ndarray],
+    ch_B: Sequence[np.ndarray],
+    adv_A: np.ndarray,
+    adv_B: np.ndarray,
+    alignment_tokens: Sequence[Sequence[str]],
+    line_group: Sequence[int],
+    ono_clause_flags: Sequence[int],
+    clause_surfaces: Optional[Sequence[str]],
+    clause_speakers: Sequence[Any],
+    clause_tid_seqs: Dict[int, List[int]],
+) -> Dict[str, int]:
+    """非循环双视角 SHARED 物理同步一致性修复（原地更新 refined_A / refined_B）：
+    - 仅当两视角单轨探针在 SHARED 块内违背已验证物理时钟 |t_A - t_B - dt_AB| > 2.5s
+      （或在无同步空档单侧坍塌）时激活；
+    - 以真实台词文本双视角 CTC 交叉打分 + 零串音 H_1hot 连续段联合判决（杜绝 H_hyb 自相关循环偏差）；
+    - 严守不伤好句守卫（清晰未抢音句 sc >= -2.50 绝不被更弱对侧覆盖）；
+    - 支持单侧剪辑幽灵精准剔除、单侧漂移投影修复及模糊闷音段双视角联合重对齐。
+    """
+    stats = {"fixed_A": 0, "fixed_B": 0, "dropped_A": 0, "dropped_B": 0, "joint": 0}
+    coop_A_np = ch_A[0]
+    coop_B_np = ch_B[0]
+    T_A, T_B = int(coop_A_np.shape[0]), int(coop_B_np.shape[0])
+    dur_A, dur_B = float(T_A) * FRAME_SEC, float(T_B) * FRAME_SEC
+
+    def _build_oth_spans(
+        refined_side: Dict[str, Dict[int, List[Dict[str, Any]]]], excl_spk: str
+    ) -> List[Tuple[float, float, float]]:
+        spans: List[Tuple[float, float, float]] = []
+        for osp, cl_o in spk_to_clauses.items():
+            if osp == excl_spk or osp not in refined_side:
+                continue
+            pmap = refined_side[osp]
+            for oci in cl_o:
+                if ono_clause_flags[oci] != 0 or len(alignment_tokens[oci]) < 2:
+                    continue
+                inf = _clause_summary(pmap.get(oci, []))
+                if not inf["skipped"] and float(inf["dur"]) >= 0.15 and float(inf["score"]) >= -3.60:
+                    spans.append((float(inf["st"]), float(inf["en"]), float(inf["score"])))
+        return spans
+
+    def _cont_frac(st: float, en: float, my_sc: float, spans: Sequence[Tuple[float, float, float]]) -> float:
+        dur = max(1e-3, en - st)
+        ov = 0.0
+        for ost, oen, osc in spans:
+            if osc >= my_sc + 0.25:
+                o = min(en, oen) - max(st, ost)
+                if o > 0.0:
+                    ov += o
+        return min(1.0, ov / dur)
+
+    for spk, cl in spk_to_clauses.items():
+        if spk not in refined_A or spk not in refined_B:
+            continue
+        sides = spk_sides.get(spk, [])
+        segs_A2B = per_spk_dt.get((spk, "A"), [])
+        segs_B2A = per_spk_dt.get((spk, "B"), [])
+        if not segs_A2B and not segs_B2A:
+            continue
+
+        oth_A = _build_oth_spans(refined_A, spk)
+        oth_B = _build_oth_spans(refined_B, spk)
+
+        synced_A: Dict[int, Tuple[float, float]] = {}
+        synced_B: Dict[int, Tuple[float, float]] = {}
+        bad_items: List[Dict[str, Any]] = []
+
+        for k, ci in enumerate(cl):
+            if k >= len(sides) or sides[k] != "SHARED":
+                continue
+            if ono_clause_flags[ci] != 0 or len(clause_tid_seqs[ci]) < 2:
+                continue
+            ia = _clause_summary(refined_A[spk].get(ci, []))
+            ib = _clause_summary(refined_B[spk].get(ci, []))
+            if ia["skipped"] or ib["skipped"]:
+                continue
+            stA, enA, scA = float(ia["st"]), float(ia["en"]), float(ia["score"])
+            stB, enB, scB = float(ib["st"]), float(ib["en"]), float(ib["score"])
+            tA, tB = 0.5 * (stA + enA), 0.5 * (stB + enB)
+            dt_obs = tA - tB
+            cov_A2B = _eval_dt_curve_for_segs(segs_A2B, tA, pad=8.0)
+            cov_B2A = _eval_dt_curve_for_segs(segs_B2A, tB, pad=8.0)
+            exps: List[float] = []
+            if cov_A2B is not None:
+                exps.append(-cov_A2B[0])
+            if cov_B2A is not None:
+                exps.append(+cov_B2A[0])
+
+            if exps and min(abs(dt_obs - x) for x in exps) <= 2.5:
+                synced_A[k] = (stA, enA)
+                synced_B[k] = (stB, enB)
+                continue
+            if not exps:
+                if (
+                    (scA <= -5.0 and scB >= -4.0 and scB - scA >= 1.5)
+                    or (scB <= -5.0 and scA >= -4.0 and scA - scB >= 1.5)
+                ):
+                    bad_items.append({
+                        "k": k, "ci": ci, "stA": stA, "enA": enA, "scA": scA,
+                        "stB": stB, "enB": enB, "scB": scB,
+                        "cov_A2B": None, "cov_B2A": None, "kind": "UNSYNCED",
+                    })
+                continue
+            bad_items.append({
+                "k": k, "ci": ci, "stA": stA, "enA": enA, "scA": scA,
+                "stB": stB, "enB": enB, "scB": scB,
+                "cov_A2B": cov_A2B, "cov_B2A": cov_B2A, "kind": "CONTRADICT",
+            })
+
+        if not bad_items:
+            continue
+
+        # 仅使用零串音 H_1hot 评估跨视角匹配 Z（杜绝 H_hyb 自相关循环偏差）
+        z1_A2B: Dict[int, float] = {}
+        z1_B2A: Dict[int, float] = {}
+        for dst, src_cov_key, z_dict, T_dst, dur_dst in (
+            ("B", "cov_A2B", z1_A2B, T_B, dur_B),
+            ("A", "cov_B2A", z1_B2A, T_A, dur_A),
+        ):
+            if (spk, dst) not in per_spk_fft:
+                continue
+            _Hh, H1_src, Ft_dst, Fsq_dst, nfft_dst = per_spk_fft[(spk, dst)]
+            hsq_1 = np.sum(H1_src**2, axis=1).astype(np.float32)
+            sp_l, dt_l, idx_l = [], [], []
+            for idx_i, it in enumerate(bad_items):
+                cov = it[src_cov_key]
+                if cov is None:
+                    continue
+                st_s, en_s = (it["stA"], it["enA"]) if dst == "B" else (it["stB"], it["enB"])
+                fs0 = max(0, int(round(st_s / FRAME_SEC)))
+                fs1 = min(int(H1_src.shape[0]), int(round(en_s / FRAME_SEC)))
+                if fs1 - fs0 >= 3 and 0.0 <= st_s + cov[0] and en_s + cov[0] <= dur_dst:
+                    sp_l.append((fs0, fs1))
+                    dt_l.append(cov[0])
+                    idx_l.append(idx_i)
+            if idx_l:
+                z1s = batch_utterance_local_dt_z_fft(H1_src, hsq_1, Ft_dst, Fsq_dst, T_dst, nfft_dst, sp_l, dt_l, tol_f=3)
+                for ii, zv in zip(idx_l, z1s):
+                    z_dict[ii] = float(zv)
+
+        for idx_i, it in enumerate(bad_items):
+            ci = int(it["ci"])
+            toks, tids = alignment_tokens[ci], clause_tid_seqs[ci]
+            cA = _cont_frac(it["stA"], it["enA"], it["scA"], oth_A)
+            cB = _cont_frac(it["stB"], it["enB"], it["scB"], oth_B)
+            it["cA"], it["cB"] = cA, cB
+            it["z1_A2B"] = z1_A2B.get(idx_i, -1.0)
+            it["z1_B2A"] = z1_B2A.get(idx_i, -1.0)
+
+            sc_A_at_B, proj_A_span, proj_A_toks = -7.5, None, None
+            if it["cov_B2A"] is not None:
+                dt_b2a = float(it["cov_B2A"][0])
+                p_st, p_en = it["stB"] + dt_b2a, it["enB"] + dt_b2a
+                if 0.0 <= p_st and p_en <= dur_A and p_en > p_st + 0.04:
+                    proj_A_span = (p_st, p_en)
+                    vr = slice_ctc_verify_clause(
+                        toks, ctx_A, ch_A, adv_A, p_st, p_en, 0.50, None, None, tids, build_tokens=True
+                    )
+                    if vr["matched"]:
+                        sc_A_at_B = float(np.clip(vr["sc_bal"], -7.5, -0.3))
+                        if (
+                            abs(0.5 * (float(vr["start_sec"]) + float(vr["end_sec"])) - 0.5 * (p_st + p_en)) <= 0.40
+                            and float(vr["sc_bal"]) >= -3.40
+                        ):
+                            proj_A_span = (float(vr["start_sec"]), float(vr["end_sec"]))
+                            proj_A_toks = [dict(r, line_index=ci) for r in vr["tokens"]]
+
+            sc_B_at_A, proj_B_span, proj_B_toks = -7.5, None, None
+            if it["cov_A2B"] is not None:
+                dt_a2b = float(it["cov_A2B"][0])
+                p_st, p_en = it["stA"] + dt_a2b, it["enA"] + dt_a2b
+                if 0.0 <= p_st and p_en <= dur_B and p_en > p_st + 0.04:
+                    proj_B_span = (p_st, p_en)
+                    vr = slice_ctc_verify_clause(
+                        toks, ctx_B, ch_B, adv_B, p_st, p_en, 0.50, None, None, tids, build_tokens=True
+                    )
+                    if vr["matched"]:
+                        sc_B_at_A = float(np.clip(vr["sc_bal"], -7.5, -0.3))
+                        if (
+                            abs(0.5 * (float(vr["start_sec"]) + float(vr["end_sec"])) - 0.5 * (p_st + p_en)) <= 0.40
+                            and float(vr["sc_bal"]) >= -3.40
+                        ):
+                            proj_B_span = (float(vr["start_sec"]), float(vr["end_sec"]))
+                            proj_B_toks = [dict(r, line_index=ci) for r in vr["tokens"]]
+
+            it["sc_A_at_B"], it["sc_B_at_A"] = sc_A_at_B, sc_B_at_A
+            it["proj_A"], it["proj_B"] = proj_A_span, proj_B_span
+            it["proj_A_toks"], it["proj_B_toks"] = proj_A_toks, proj_B_toks
+            scA_eff = float(np.clip(it["scA"], -7.5, -0.3)) - 2.5 * cA
+            scB_eff = float(np.clip(it["scB"], -7.5, -0.3)) - 2.5 * cB
+            it["ev_B_true"] = (
+                (scB_eff + sc_A_at_B + 0.40 * float(np.clip(it["z1_B2A"], -2.0, 4.0)))
+                - (scA_eff + sc_B_at_A + 0.40 * float(np.clip(it["z1_A2B"], -2.0, 4.0)))
+            )
+
+        sync_ks = sorted(synced_A.keys())
+        runs: List[List[Dict[str, Any]]] = []
+        for it in bad_items:
+            if runs:
+                prev_k = int(runs[-1][-1]["k"])
+                if not any(prev_k < sk < int(it["k"]) for sk in sync_ks) and (int(it["k"]) - prev_k) <= 25:
+                    runs[-1].append(it)
+                    continue
+            runs.append([it])
+
+        for run in runs:
+            k_first, k_last = int(run[0]["k"]), int(run[-1]["k"])
+            prev_sks = [sk for sk in sync_ks if sk < k_first]
+            next_sks = [sk for sk in sync_ks if sk > k_last]
+            a_lo = synced_A[prev_sks[-1]][1] - 0.3 if prev_sks else -1.0
+            a_hi = synced_A[next_sks[0]][0] + 0.3 if next_sks else dur_A + 1.0
+            b_lo = synced_B[prev_sks[-1]][1] - 0.3 if prev_sks else -1.0
+            b_hi = synced_B[next_sks[0]][0] + 0.3 if next_sks else dur_B + 1.0
+
+            mean_ev_B = float(np.mean([x["ev_B_true"] for x in run]))
+            mean_scA = float(np.mean([x["scA"] for x in run]))
+            mean_scB = float(np.mean([x["scB"] for x in run]))
+            mean_scA_proj = float(np.mean([x["sc_A_at_B"] for x in run]))
+            mean_scB_proj = float(np.mean([x["sc_B_at_A"] for x in run]))
+            mean_z1_B2A = float(np.mean([x["z1_B2A"] for x in run]))
+            mean_z1_A2B = float(np.mean([x["z1_A2B"] for x in run]))
+            min_margin = 1.20 if len(run) == 1 else 0.50
+
+            if mean_ev_B >= min_margin:
+                all_cut_A = (mean_scA <= -5.2 and mean_scB >= -4.4 and mean_scA_proj <= -5.4 and mean_z1_B2A < 0.40)
+                for x in run:
+                    ci = int(x["ci"])
+                    if all_cut_A or (x["kind"] == "UNSYNCED" and x["scA"] <= -5.0):
+                        refined_A[spk][ci] = _make_skipped_clause_tokens(alignment_tokens[ci], ci)
+                        stats["dropped_A"] += 1
+                    elif x["proj_A"] is not None:
+                        if x["scA"] >= -2.50 and x["cA"] < 0.30 and x["scB"] < x["scA"] - 0.50 and x["sc_A_at_B"] < x["scA"]:
+                            continue
+                        nst, nen = x["proj_A"]
+                        if a_lo - 0.5 <= nst and nen <= a_hi + 0.5:
+                            toks_new = x["proj_A_toks"] or _project_clause_tokens(
+                                refined_B[spk].get(ci), ci, float(x["cov_B2A"][0]), dur_A
+                            )
+                            if toks_new is not None:
+                                refined_A[spk][ci] = toks_new
+                                stats["fixed_A"] += 1
+            elif (-mean_ev_B) >= min_margin:
+                all_cut_B = (mean_scB <= -5.2 and mean_scA >= -4.4 and mean_scB_proj <= -5.4 and mean_z1_A2B < 0.40)
+                for x in run:
+                    ci = int(x["ci"])
+                    if all_cut_B or (x["kind"] == "UNSYNCED" and x["scB"] <= -5.0):
+                        refined_B[spk][ci] = _make_skipped_clause_tokens(alignment_tokens[ci], ci)
+                        stats["dropped_B"] += 1
+                    elif x["proj_B"] is not None:
+                        if x["scB"] >= -2.50 and x["cB"] < 0.30 and x["scA"] < x["scB"] - 0.50 and x["sc_B_at_A"] < x["scB"]:
+                            continue
+                        nst, nen = x["proj_B"]
+                        if b_lo - 0.5 <= nst and nen <= b_hi + 0.5:
+                            toks_new = x["proj_B_toks"] or _project_clause_tokens(
+                                refined_A[spk].get(ci), ci, float(x["cov_A2B"][0]), dur_B
+                            )
+                            if toks_new is not None:
+                                refined_B[spk][ci] = toks_new
+                                stats["fixed_B"] += 1
+            elif len(run) >= 3 and prev_sks and next_sks and "tokenizer" in ctx_A:
+                dts_ab: List[float] = []
+                for x in run:
+                    if x["cov_B2A"] is not None:
+                        dts_ab.append(+float(x["cov_B2A"][0]))
+                    elif x["cov_A2B"] is not None:
+                        dts_ab.append(-float(x["cov_A2B"][0]))
+                if dts_ab and (max(dts_ab) - min(dts_ab)) <= 1.5 and (a_hi - a_lo) <= 240.0:
+                    dt_med = float(np.median(dts_ab))
+                    gap_cis = [
+                        cl[kk]
+                        for kk in range(prev_sks[-1] + 1, next_sks[0])
+                        if ono_clause_flags[cl[kk]] == 0
+                    ]
+                    if 3 <= len(gap_cis) <= 45:
+                        j_res = _joint_realign_shared_run(
+                            gap_cis, alignment_tokens, line_group, ono_clause_flags,
+                            clause_surfaces, clause_speakers, ctx_A, coop_A_np, coop_B_np,
+                            a_lo, a_hi, dt_med,
+                        )
+                        if j_res:
+                            for x in run:
+                                ci = int(x["ci"])
+                                if ci in j_res:
+                                    refined_A[spk][ci], refined_B[spk][ci] = j_res[ci]
+                                    stats["joint"] += 1
+    return stats
+
 
 

@@ -24,10 +24,20 @@ from fa_asmr.aligners.multipersp_acoustic import (
     detect_clean_audio_segments,
     ensure_numba_warmed_up,
 )
+from fa_asmr.aligners.multipersp_dt import (
+    build_dual_speaker_templates,
+    build_other_speaker_fg_mask,
+    build_target_fft_cache,
+    doubly_center_emission,
+    solve_per_speaker_dt,
+)
 from fa_asmr.aligners.multipersp_segments import (
     _build_fg_masks,
+    _detect_unilateral_unsynced_clauses,
     align_away_speaker_by_dt,
+    project_away_speaker_utterance_hmm,
     refine_home_segments,
+    repair_shared_synchrony,
     segment_and_assign_home,
 )
 from fa_asmr.aligners.multispeaker_acoustic import (
@@ -187,13 +197,151 @@ def run_multiperspective_pipeline(
     else:
         log("  🔗 [Step 1 声学同步段] 未检测到高相似同步段 (各自独立视角处理)")
 
-    # ── Step 2: 角色分块与主视角判定 ───────────────────────────────────────
+    # ── Step 1.5: 剔除对侧 UNSYNCED 独有剪辑段并重跑干净子集探针 ──────────
+    confirmed_excl: Dict[str, set] = {"A": set(), "B": set()}
+    if sim_segs:
+        for target_side in ("A", "B"):
+            other_side = "B" if target_side == "A" else "A"
+            probe_t = probe_A if target_side == "A" else probe_B
+            probe_o = probe_B if target_side == "A" else probe_A
+            ctx_t = ctx_A if target_side == "A" else ctx_B
+            coop_t_t = coop_A_t if target_side == "A" else coop_B_t
+            T_t, C_t = int(coop_t_t.shape[0]), int(coop_t_t.shape[1])
+            blank_id_t = int(ctx_t.get("blank", 0))
+            sc_key_t = f"sc_{target_side}"
+            sc_key_o = f"sc_{other_side}"
+
+            for spk, cl in spk_to_clauses.items():
+                # 仅对本侧并非纯客视角的角色做单侧独有段重探针（避免无意义改动远场/隔墙客视角探针）
+                if (
+                    spk_stats[spk][sc_key_o] - spk_stats[spk][sc_key_t] >= 1.20
+                    and spk_stats[spk][sc_key_t] < -3.50
+                ):
+                    continue
+                excl_list = _detect_unilateral_unsynced_clauses(
+                    cl, probe_t[spk], probe_o[spk], other_side,
+                    sim_segs, alignment_tokens, ono_clause_flags,
+                )
+                if not excl_list:
+                    continue
+                excl_set = set(excl_list)
+                keep_cls = [ci for ci in cl if ci not in excl_set]
+                sem_keep = [ci for ci in keep_cls if ono_clause_flags[ci] == 0 and len(alignment_tokens[ci]) >= 2]
+                if len(sem_keep) < 8:
+                    continue
+                old_scores = [
+                    float(_clause_summary(probe_t[spk][ci])["score"])
+                    if not _clause_summary(probe_t[spk][ci])["skipped"] else -10.0
+                    for ci in sem_keep
+                ]
+                n_clear_t = sum(1 for sc in old_scores if sc >= -2.85)
+                if n_clear_t < 8 and n_clear_t < int(0.15 * len(sem_keep)):
+                    continue
+
+                # 保护本侧已确认的另一位近麦角色，防止子集单人重探针误吞他人近麦语音
+                em_reprobe = coop_t_t
+                dom_others = {
+                    o_sp: spk_to_clauses[o_sp]
+                    for o_sp in spk_to_clauses
+                    if o_sp != spk
+                    and spk_stats[o_sp]["home"] == target_side
+                    and spk_stats[o_sp][sc_key_t] >= -3.00
+                    and spk_stats[o_sp][sc_key_t] >= spk_stats[o_sp][sc_key_o] + 0.50
+                }
+                if dom_others:
+                    fg_oth, _, _ = _build_fg_masks(dom_others, probe_t, T_t, C_t, min_score=-2.20, tok_dict=tok_dict)
+                    mask_f = fg_oth > 0.5
+                    if np.any(mask_f):
+                        em_reprobe = coop_t_t.clone()
+                        mask_t = torch.from_numpy(mask_f).to(em_reprobe.device)
+                        blank_col = em_reprobe[mask_t, blank_id_t].clone()
+                        em_reprobe[mask_t] = torch.clamp(em_reprobe[mask_t], max=-8.0)
+                        em_reprobe[mask_t, blank_id_t] = blank_col
+
+                new_sub = _align_subset_clauses(
+                    sub_indices=keep_cls,
+                    alignment_tokens=alignment_tokens,
+                    line_group=list(line_group),
+                    ono_clause_flags=list(ono_clause_flags),
+                    enable_silence_snap=enable_silence_snap,
+                    acoustic_ctx=ctx_t,
+                    custom_emission_2d=em_reprobe,
+                    enable_ono_skip=enable_ono_gate,
+                    enable_word_skip=enable_word_skip,
+                    word_skip_token_penalty=word_skip_token_penalty,
+                    clause_surfaces=clause_surfaces,
+                    clause_speakers=list(clause_speakers),
+                )
+                # 按 excl_set 切分出的连续段逐段择优采纳：只替换真正受益的受挤偏区段，保留原本已精准的区段
+                keep_runs: List[List[int]] = []
+                cur_run: List[int] = []
+                for ci in cl:
+                    if ci in excl_set:
+                        if cur_run:
+                            keep_runs.append(cur_run)
+                            cur_run = []
+                    else:
+                        cur_run.append(ci)
+                if cur_run:
+                    keep_runs.append(cur_run)
+
+                adopted_cls: List[int] = []
+                adopted_old_sc: List[float] = []
+                adopted_new_sc: List[float] = []
+                for run in keep_runs:
+                    sem_r = [ci for ci in run if ono_clause_flags[ci] == 0 and len(alignment_tokens[ci]) >= 2]
+                    if len(sem_r) < 4:
+                        continue
+                    r_old = [
+                        float(_clause_summary(probe_t[spk][ci])["score"])
+                        if not _clause_summary(probe_t[spk][ci])["skipped"] else -10.0
+                        for ci in sem_r
+                    ]
+                    r_new = [
+                        float(_clause_summary(new_sub[ci])["score"])
+                        if not _clause_summary(new_sub[ci])["skipped"] else -10.0
+                        for ci in sem_r
+                    ]
+                    if float(np.mean(r_new)) > float(np.mean(r_old)) + 0.15:
+                        adopted_cls.extend(run)
+                        adopted_old_sc.extend(r_old)
+                        adopted_new_sc.extend(r_new)
+
+                if adopted_cls:
+                    for ci in adopted_cls:
+                        probe_t[spk][ci] = new_sub[ci]
+                    for ci in excl_set:
+                        probe_t[spk][ci] = [
+                            {"token": t, "score": 0.0, "skipped": True, "ono_skipped": True, "line_index": ci}
+                            for t in alignment_tokens[ci]
+                        ]
+                    confirmed_excl[target_side].update(excl_set)
+                    scA = [_clause_summary(probe_A[spk][ci])["score"] for ci in cl if ono_clause_flags[ci] == 0 and not _clause_summary(probe_A[spk][ci])["skipped"]]
+                    scB = [_clause_summary(probe_B[spk][ci])["score"] for ci in cl if ono_clause_flags[ci] == 0 and not _clause_summary(probe_B[spk][ci])["skipped"]]
+                    mA = float(np.median(scA)) if scA else -10.0
+                    mB = float(np.median(scB)) if scB else -10.0
+                    spk_stats[spk] = {"sc_A": mA, "sc_B": mB, "home": "A" if mA >= mB else "B"}
+                    log(
+                        f"  🔄 [Step 1.5 单侧独有段重探针] [{spk}] 视角 {target_side} 剔除 {other_side} 独有 "
+                        f"{len(excl_set)} 句，修复 {len(adopted_cls)} 句 "
+                        f"(受影响段均值 {float(np.mean(adopted_old_sc)):.2f} -> {float(np.mean(adopted_new_sc)):.2f})"
+                    )
+
+    # ── Step 2: 解耦双侧 2 状态 HMM 主视角判定 ──────────────────────────────
     spk_sides: Dict[str, List[Optional[str]]] = {}
+    blank_id_A = int(ctx_A.get("blank", 0))
     for spk, cl in spk_to_clauses.items():
         sides, segs = segment_and_assign_home(
             spk, cl, probe_A[spk], probe_B[spk],
             alignment_tokens, ono_clause_flags, clause_tid_seqs,
             norm_p_A, act_A, norm_p_B, act_B, coop_A_np, coop_B_np, sim_segs,
+            all_probe_A=probe_A,
+            all_probe_B=probe_B,
+            adv_A_np=adv_A_np,
+            adv_B_np=adv_B_np,
+            blank_id=blank_id_A,
+            excl_A=confirmed_excl["A"],
+            excl_B=confirmed_excl["B"],
         )
         spk_sides[spk] = sides
         chunk_desc = ", ".join(
@@ -202,11 +350,63 @@ def run_multiperspective_pipeline(
         )
         log(f"  🎭 [Step 2 主视角切块] [{spk}]: {chunk_desc}")
 
+    # ── Step 2.5: 每角色零串音双模板 Δt_spk(t) 求解与局部偏移曲线提取 ──────────
+    blank_id_A = int(ctx_A.get("blank", 0))
+    ignored_A = set(ctx_A.get("ignored_classes", ()))
+    valid_cls_all = [c for c in range(coop_A_np.shape[1]) if c != blank_id_A and c not in ignored_A]
+    min_dt_frames = int(round(25.0 / FRAME_SEC))
+    use_per_spk_dt = (
+        len(valid_cls_all) > 0
+        and int(coop_A_np.shape[0]) >= min_dt_frames
+        and int(coop_B_np.shape[0]) >= min_dt_frames
+    )
+    per_spk_dt: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    per_spk_fft: Dict[Tuple[str, str], Tuple[np.ndarray, np.ndarray, List[torch.Tensor], List[torch.Tensor], int]] = {}
+    if use_per_spk_dt:
+        for spk in spk_to_clauses:
+            sides_s = spk_sides[spk]
+            has_shared_s = any(sd == "SHARED" for sd in sides_s)
+            for src_side in ("B", "A"):
+                tgt_side = "A" if src_side == "B" else "B"
+                has_away_dir = any(sd == src_side for sd in sides_s)
+                if not has_away_dir and not has_shared_s:
+                    continue
+                coop_src = coop_A_np if src_side == "A" else coop_B_np
+                probe_src = probe_A if src_side == "A" else probe_B
+                probe_tgt = probe_A if tgt_side == "A" else probe_B
+                ch_tgt = ch_A if tgt_side == "A" else ch_B
+                T_t_len = int(ch_tgt[0].shape[0])
+
+                fg_oth_tgt = build_other_speaker_fg_mask(
+                    probe_tgt, spk_to_clauses, exclude_spk=spk, T_len=T_t_len,
+                    excl_clauses=confirmed_excl[tgt_side], score_thr=-3.0,
+                )
+                E_tgts = [doubly_center_emission(ch_tgt[0], valid_cls_all, -20.0, fg_oth_tgt, 0.15)]
+                for ch_lr in ch_tgt[1:]:
+                    E_tgts.append(doubly_center_emission(ch_lr, valid_cls_all, -20.0, fg_oth_tgt, 0.35))
+
+                H_hyb, H_1hot, act_spk = build_dual_speaker_templates(
+                    coop_src, probe_src, spk_to_clauses, spk, tok_dict,
+                    ono_clause_flags, valid_cls_all, excl_src=confirmed_excl[src_side],
+                )
+                segs_spk = solve_per_speaker_dt(H_hyb, H_1hot, act_spk, E_tgts)
+                per_spk_dt[(spk, src_side)] = segs_spk
+                if segs_spk:
+                    F_tgts, F_sq, n_fft = build_target_fft_cache(E_tgts)
+                    per_spk_fft[(spk, tgt_side)] = (H_hyb, H_1hot, F_tgts, F_sq, n_fft)
+                    if has_away_dir:
+                        s_desc = ", ".join(
+                            f"{sg['dt']:+.2f}s({sg['src_st']:.0f}..{sg['src_en']:.0f},Z={sg['z_coh']:.1f})"
+                            for sg in segs_spk[:6]
+                        )
+                        log(f"  🧭 [Step 2.5 每角色 Δt] [{spk}] {src_side}->{tgt_side}: {s_desc}{' ...' if len(segs_spk) > 6 else ''}")
+
     # ── Step 3: Home 全量采纳与纯 STFT 单声源碰撞局部修复 (A/B 双线程并行) ───
     refined_probes: Dict[str, Dict[str, Dict[int, List[Dict[str, Any]]]]] = {}
     side_meta: Dict[str, Dict[str, Any]] = {}
 
     def _step3_one_side(target_side: str) -> Tuple[str, Dict[str, Dict[int, List[Dict[str, Any]]]], Dict[str, Any]]:
+        opp_side = "B" if target_side == "A" else "A"
         ctx_t = ctx_A if target_side == "A" else ctx_B
         coop_t_t = coop_A_t if target_side == "A" else coop_B_t
         coop_t_np = coop_A_np if target_side == "A" else coop_B_np
@@ -216,6 +416,7 @@ def run_multiperspective_pipeline(
         probe_t = probe_A if target_side == "A" else probe_B
         probe_h_other = probe_B if target_side == "A" else probe_A
         np_h_oth, act_h_oth = (norm_p_B, act_B) if target_side == "A" else (norm_p_A, act_A)
+        norm_t0, act_t0 = acts_t[0]
         T_t, C_t = coop_t_np.shape
 
         home_cls = {s: [cl[k] for k, sd in enumerate(spk_sides[s]) if sd in (target_side, "SHARED")] for s, cl in spk_to_clauses.items()}
@@ -231,16 +432,34 @@ def run_multiperspective_pipeline(
         ]
         solo_chk = _AudioSoloChecker(ctx_t.get("_stereo_wav"), ref_spans)
 
-        away_hits_p1: List[Tuple[float, float, float]] = []
+        away_hits_p1: List[Tuple[float, ...]] = []
         away_eval_cache: Dict[Tuple[Any, ...], Tuple[Optional[Dict[str, Any]], List[Tuple[int, int]]]] = {}
+        excl_target = confirmed_excl[target_side]
+        excl_opp = confirmed_excl[opp_side]
         for s in away_spks:
-            _, hits_s = align_away_speaker_by_dt(
-                away_cls[s], target_side, probe_h_other[s], sim_segs,
-                ctx_t, ch_t, adv_t, np_h_oth, act_h_oth, acts_t, fg0, fgc0,
-                alignment_tokens, ono_clause_flags, clause_surfaces, clause_tid_seqs,
-                is_final_pass=False, eval_cache=away_eval_cache,
-            )
-            away_hits_p1.extend(hits_s)
+            if use_per_spk_dt:
+                segs_s = per_spk_dt.get((s, opp_side), [])
+                fft_s = per_spk_fft.get((s, target_side))
+                if segs_s and fft_s is not None:
+                    H_hyb_s, H_1hot_s, F_tgts_s, F_sq_s, n_fft_s = fft_s
+                    _, hits_s = project_away_speaker_utterance_hmm(
+                        away_cls[s], probe_h_other[s], segs_s,
+                        H_hyb_s, H_1hot_s, F_tgts_s, F_sq_s, n_fft_s,
+                        ctx_t, ch_t, adv_t, np_h_oth, act_h_oth, norm_t0, act_t0,
+                        fg0, fgc0, alignment_tokens, ono_clause_flags, clause_surfaces,
+                        clause_tid_seqs, line_group, is_final_pass=False,
+                        exclude_clauses=excl_opp | excl_target,
+                    )
+                    away_hits_p1.extend(hits_s)
+            else:
+                _, hits_s = align_away_speaker_by_dt(
+                    away_cls[s], target_side, probe_h_other[s], sim_segs,
+                    ctx_t, ch_t, adv_t, np_h_oth, act_h_oth, acts_t, fg0, fgc0,
+                    alignment_tokens, ono_clause_flags, clause_surfaces, clause_tid_seqs,
+                    is_final_pass=False, eval_cache=away_eval_cache,
+                    exclude_clauses=excl_target,
+                )
+                away_hits_p1.extend(hits_s)
 
         ref_probe = refine_home_segments(
             active_home, home_cls, spk_to_clauses, probe_t, away_hits_p1,
@@ -261,12 +480,51 @@ def run_multiperspective_pipeline(
             refined_probes[t_side] = ref_p
             side_meta[t_side] = m_s
 
+    # ── Step 3.5: 非循环双视角 SHARED 物理同步一致性修复 ─────────────────────
+    if use_per_spk_dt and per_spk_dt:
+        sh_stats = repair_shared_synchrony(
+            spk_to_clauses=spk_to_clauses,
+            spk_sides=spk_sides,
+            refined_A=refined_probes["A"],
+            refined_B=refined_probes["B"],
+            per_spk_dt=per_spk_dt,
+            per_spk_fft=per_spk_fft,
+            ctx_A=ctx_A, ctx_B=ctx_B,
+            ch_A=ch_A, ch_B=ch_B,
+            adv_A=adv_A_np, adv_B=adv_B_np,
+            alignment_tokens=alignment_tokens,
+            line_group=line_group,
+            ono_clause_flags=ono_clause_flags,
+            clause_surfaces=clause_surfaces,
+            clause_speakers=clause_speakers,
+            clause_tid_seqs=clause_tid_seqs,
+        )
+        tot_sh = sum(sh_stats.values())
+        if tot_sh > 0:
+            log(
+                f"  🔧 [Step 3.5 SHARED 同步一致性修复] 校正 A={sh_stats['fixed_A']} B={sh_stats['fixed_B']} "
+                f"联合重对齐={sh_stats['joint']} 单侧剪辑剔除 A={sh_stats['dropped_A']} B={sh_stats['dropped_B']}"
+            )
+            if sh_stats["fixed_A"] + sh_stats["dropped_A"] + sh_stats["joint"] > 0:
+                fg_a, fgc_a, _ = _build_fg_masks(
+                    side_meta["A"]["home_cls"], refined_probes["A"],
+                    int(coop_A_np.shape[0]), int(coop_A_np.shape[1]), min_score=-2.35, tok_dict=tok_dict,
+                )
+                side_meta["A"]["fg"], side_meta["A"]["fgc"] = fg_a, fgc_a
+            if sh_stats["fixed_B"] + sh_stats["dropped_B"] + sh_stats["joint"] > 0:
+                fg_b, fgc_b, _ = _build_fg_masks(
+                    side_meta["B"]["home_cls"], refined_probes["B"],
+                    int(coop_B_np.shape[0]), int(coop_B_np.shape[1]), min_score=-2.35, tok_dict=tok_dict,
+                )
+                side_meta["B"]["fg"], side_meta["B"]["fgc"] = fg_b, fgc_b
+
     # ── Step 4: 客视角局部 Δt 对齐与原生双视角输出组装 (A/B 双线程并行) ───────
     streams = list(spk_to_clauses.values())
     spk_persp_pref = {s: float(spk_stats[s]["sc_B"] - spk_stats[s]["sc_A"]) for s in spk_to_clauses}
     flat_by_side: Dict[str, List[Dict[str, Any]]] = {}
+    away_borderline_by_side: Dict[str, List[Dict[str, Any]]] = {"A": [], "B": []}
 
-    def _step4_one_side(target_side: str) -> Tuple[str, List[Dict[str, Any]], List[str]]:
+    def _step4_one_side(target_side: str) -> Tuple[str, List[Dict[str, Any]], List[str], List[Dict[str, Any]]]:
         opp_side = "B" if target_side == "A" else "A"
         meta = side_meta[target_side]
         ctx_t = ctx_A if target_side == "A" else ctx_B
@@ -274,7 +532,9 @@ def run_multiperspective_pipeline(
         adv_t = adv_A_np if target_side == "A" else adv_B_np
         acts_t = acts_A if target_side == "A" else acts_B
         np_h_oth, act_h_oth = (norm_p_B, act_B) if target_side == "A" else (norm_p_A, act_A)
+        norm_t0, act_t0 = acts_t[0]
         side_logs: List[str] = []
+        side_borderline: List[Dict[str, Any]] = []
 
         final_map: Dict[int, List[Dict[str, Any]]] = {}
         for s in meta["active_home"]:
@@ -284,47 +544,111 @@ def run_multiperspective_pipeline(
                     _tk["_mp_home"] = True
                 final_map[ci] = toks_h
 
+        excl_target = confirmed_excl[target_side]
+        excl_opp = confirmed_excl[opp_side]
         for s in meta["away_spks"]:
             probe_h = refined_probes[opp_side].get(s, (probe_B if opp_side == "B" else probe_A)[s])
-            amap, _ = align_away_speaker_by_dt(
-                meta["away_cls"][s], target_side, probe_h, sim_segs,
-                ctx_t, ch_t, adv_t, np_h_oth, act_h_oth, acts_t,
-                meta["fg"], meta["fgc"],
-                alignment_tokens, ono_clause_flags, clause_surfaces, clause_tid_seqs,
-                is_final_pass=True, eval_cache=meta["eval_cache"], fg_changed_cs=meta["fg_diff_cs"],
-                line_group=line_group,
-            )
-            full_s = spk_to_clauses[s]
-            home_set_s = set(meta["home_cls"].get(s, ()))
-            home_st = {}
-            for ci_s in full_s:
-                if ci_s in home_set_s:
-                    ih = _clause_summary(final_map[ci_s])
-                    if not ih["skipped"]:
-                        home_st[ci_s] = float(ih["st"])
-            prev_h = -1e9
-            next_h_map: Dict[int, float] = {}
-            nh = 1e9
-            for ci_s in reversed(full_s):
-                if ci_s in home_st:
-                    nh = home_st[ci_s]
-                next_h_map[ci_s] = nh
-            last_st = -1e9
-            for ci_s in full_s:
-                if ci_s in home_st:
-                    prev_h = home_st[ci_s]
-                    last_st = max(last_st, prev_h)
-                elif ci_s in amap:
-                    iaw = _clause_summary(amap[ci_s])
-                    if not iaw["skipped"]:
-                        st_aw = float(iaw["st"])
-                        if st_aw <= max(prev_h, last_st) + 0.05 or st_aw >= next_h_map[ci_s] - 0.05:
-                            amap[ci_s] = [
-                                {"token": t, "score": 0.0, "skipped": True, "ono_skipped": True, "line_index": ci_s}
-                                for t in alignment_tokens[ci_s]
+            bl_s: List[Dict[str, Any]] = []
+            if use_per_spk_dt:
+                segs_s = per_spk_dt.get((s, opp_side), [])
+                fft_s = per_spk_fft.get((s, target_side))
+                if segs_s and fft_s is not None:
+                    H_hyb_s, H_1hot_s, F_tgts_s, F_sq_s, n_fft_s = fft_s
+                    amap, _ = project_away_speaker_utterance_hmm(
+                        meta["away_cls"][s], probe_h, segs_s,
+                        H_hyb_s, H_1hot_s, F_tgts_s, F_sq_s, n_fft_s,
+                        ctx_t, ch_t, adv_t, np_h_oth, act_h_oth, norm_t0, act_t0,
+                        meta["fg"], meta["fgc"],
+                        alignment_tokens, ono_clause_flags, clause_surfaces,
+                        clause_tid_seqs, line_group, is_final_pass=True,
+                        exclude_clauses=excl_opp | excl_target,
+                        borderline_out=bl_s,
+                    )
+                else:
+                    amap = {
+                        ci_a: [
+                            {"token": t, "score": 0.0, "skipped": True, "ono_skipped": True, "line_index": ci_a}
+                            for t in alignment_tokens[ci_a]
+                        ]
+                        for ci_a in meta["away_cls"][s]
+                    }
+                # 同角色 HOME 物理碰撞保护（保留跨同步段合法倒跳，仅防客视角与同角色主视角实句叠撞）
+                home_spans_s: List[Tuple[float, float]] = []
+                for ci_h in meta["home_cls"].get(s, ()):
+                    ih = _clause_summary(final_map[ci_h])
+                    if not ih["skipped"] and float(ih["en"]) > float(ih["st"]):
+                        home_spans_s.append((float(ih["st"]), float(ih["en"])))
+                if home_spans_s:
+                    for ci_a in meta["away_cls"][s]:
+                        iaw = _clause_summary(amap[ci_a])
+                        if iaw["skipped"]:
+                            continue
+                        st_aw, en_aw = float(iaw["st"]), float(iaw["en"])
+                        mid_aw = 0.5 * (st_aw + en_aw)
+                        collides_home = any(
+                            (hst - 0.10 <= mid_aw <= hen + 0.10)
+                            or (min(en_aw, hen) - max(st_aw, hst) >= 0.30)
+                            for hst, hen in home_spans_s
+                        )
+                        if collides_home:
+                            amap[ci_a] = [
+                                {"token": t, "score": 0.0, "skipped": True, "ono_skipped": True, "line_index": ci_a}
+                                for t in alignment_tokens[ci_a]
                             ]
-                        else:
-                            last_st = st_aw
+                for bc in bl_s:
+                    st_b, en_b = float(bc["start"]), float(bc["end"])
+                    mid_b = 0.5 * (st_b + en_b)
+                    if home_spans_s and any(
+                        (hst - 0.10 <= mid_b <= hen + 0.10)
+                        or (min(en_b, hen) - max(st_b, hst) >= 0.30)
+                        for hst, hen in home_spans_s
+                    ):
+                        continue
+                    bc_rec = dict(bc)
+                    bc_rec["speaker"] = s
+                    bc_rec["perspective"] = target_side
+                    side_borderline.append(bc_rec)
+            else:
+                amap, _ = align_away_speaker_by_dt(
+                    meta["away_cls"][s], target_side, probe_h, sim_segs,
+                    ctx_t, ch_t, adv_t, np_h_oth, act_h_oth, acts_t,
+                    meta["fg"], meta["fgc"],
+                    alignment_tokens, ono_clause_flags, clause_surfaces, clause_tid_seqs,
+                    is_final_pass=True, eval_cache=meta["eval_cache"], fg_changed_cs=meta["fg_diff_cs"],
+                    line_group=line_group,
+                    exclude_clauses=excl_target,
+                )
+                full_s = spk_to_clauses[s]
+                home_set_s = set(meta["home_cls"].get(s, ()))
+                home_st = {}
+                for ci_s in full_s:
+                    if ci_s in home_set_s:
+                        ih = _clause_summary(final_map[ci_s])
+                        if not ih["skipped"]:
+                            home_st[ci_s] = float(ih["st"])
+                prev_h = -1e9
+                next_h_map: Dict[int, float] = {}
+                nh = 1e9
+                for ci_s in reversed(full_s):
+                    if ci_s in home_st:
+                        nh = home_st[ci_s]
+                    next_h_map[ci_s] = nh
+                last_st = -1e9
+                for ci_s in full_s:
+                    if ci_s in home_st:
+                        prev_h = home_st[ci_s]
+                        last_st = max(last_st, prev_h)
+                    elif ci_s in amap:
+                        iaw = _clause_summary(amap[ci_s])
+                        if not iaw["skipped"]:
+                            st_aw = float(iaw["st"])
+                            if st_aw <= max(prev_h, last_st) + 0.05 or st_aw >= next_h_map[ci_s] - 0.05:
+                                amap[ci_s] = [
+                                    {"token": t, "score": 0.0, "skipped": True, "ono_skipped": True, "line_index": ci_s}
+                                    for t in alignment_tokens[ci_s]
+                                ]
+                            else:
+                                last_st = st_aw
             kept_n = sum(1 for ci in amap if not _clause_summary(amap[ci])["skipped"])
             side_logs.append(f"  🎯 [Step 4 -> 视角 {target_side}] 客视角 [{s}] 保留 {kept_n}/{len(meta['away_cls'][s])} 句")
             for _ci_a, _toks_a in amap.items():
@@ -341,13 +665,16 @@ def run_multiperspective_pipeline(
                     {"token": t, "score": 0.0, "skipped": True, "ono_skipped": True, "line_index": ci}
                     for t in alignment_tokens[ci]
                 )
-        return target_side, flat_side, side_logs
+        return target_side, flat_side, side_logs, side_borderline
 
     with ThreadPoolExecutor(max_workers=2) as ex:
-        for t_side, fl_s, s_logs in ex.map(_step4_one_side, ("A", "B")):
+        for t_side, fl_s, s_logs, s_bl in ex.map(_step4_one_side, ("A", "B")):
             flat_by_side[t_side] = fl_s
+            away_borderline_by_side[t_side] = s_bl
             for msg in s_logs:
                 log(msg)
+
+    per_spk_fft.clear()
 
     dur_A_sec = float(coop_A_np.shape[0] * FRAME_SEC)
     dur_B_sec = float(coop_B_np.shape[0] * FRAME_SEC)
@@ -386,6 +713,8 @@ def run_multiperspective_pipeline(
         "ctc_nb_active_B": _calc_nb_active(coop_B_np, ctx_B),
         "stereo_wav_16k_A": ctx_A.get("_stereo_wav"),
         "stereo_wav_16k_B": ctx_B.get("_stereo_wav"),
+        "away_borderline_A": away_borderline_by_side["A"],
+        "away_borderline_B": away_borderline_by_side["B"],
     }
     return flat_by_side["A"], streams, mp_meta
 

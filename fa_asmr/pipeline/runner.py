@@ -544,6 +544,10 @@ def _run_audit_stage(
             diagnostics_b=diag_b,
             delta_sec=float(mp_meta.get("delta_sec", 0.0)),
             sim_segs=mp_meta.get("sim_segs"),
+            away_borderline={
+                "A": mp_meta.get("away_borderline_A", ()),
+                "B": mp_meta.get("away_borderline_B", ()),
+            },
         )
     else:
         audit_report = build_alignment_audit(
@@ -578,10 +582,13 @@ def _run_audit_stage(
     else:
         sep_msg = ""
     mp_tag = "·双视角联合" if audit_report.get("is_multiperspective") else ""
+    away_bl_cnt = int(audit_report.get("away_borderline_count", 0))
+    away_bl_hi = int(audit_report.get("away_borderline_high_count", 0))
+    away_msg = f" | 客场灰区={away_bl_hi}/{away_bl_cnt}" if away_bl_cnt > 0 else ""
     log(
         f"  🔎 [声学体检{mp_tag}] 基线中位分={audit_report['track_median_score']:.2f} | "
         f"高危必审={audit_report.get('priority_review_count', 0)} | "
-        f"可疑实词句={audit_report['suspect_clauses_count']} | "
+        f"可疑实词句={audit_report['suspect_clauses_count']}{away_msg} | "
         f"未覆盖活跃语音空档={audit_report['unaligned_speech_gaps_count']}{sep_msg}"
     )
     if summary_out is not None:

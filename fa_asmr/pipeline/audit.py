@@ -751,8 +751,13 @@ def _build_priority_review(
             item["engulf_info"] = s["engulf_info"]
         if s.get("overlap_info") is not None:
             item["overlap_info"] = s["overlap_info"]
-        non_empty, ci_map, _ = _pick_pack(s.get("perspective"))
-        cb, ca = _neighbor_context_for_suspect(s.get("clause_index"), non_empty, ci_map)
+        if s.get("away_info") is not None:
+            item["away_info"] = s["away_info"]
+        non_empty, ci_map, aligned = _pick_pack(s.get("perspective"))
+        if "away_borderline_audible" in item["reasons"]:
+            cb, ca = _neighbor_context_for_gap(s.get("start"), s.get("end"), aligned)
+        else:
+            cb, ca = _neighbor_context_for_suspect(s.get("clause_index"), non_empty, ci_map)
         if cb:
             item["context_before"] = cb
         if ca:
@@ -982,6 +987,152 @@ def _is_covered_on_peer(
     return sum(end - start for start, end in _merge_intervals(overlaps)) >= 0.35 * dur
 
 
+def _build_away_borderline_suspects(
+    away_borderline: Optional[Dict[str, Sequence[Dict[str, Any]]]],
+    metas_a: Sequence[Dict[str, Any]],
+    metas_b: Sequence[Dict[str, Any]],
+    max_high_clusters_per_side: int = 6,
+) -> List[Dict[str, Any]]:
+    """将双视角步进中收集的客视角灰区候选转为体检条目：
+    - 仅纳入本侧跳过且对侧已对齐的有效实词句（双侧均跳过已由 skipped_semantic 覆盖）；
+    - 按同说话人相邻时间（gap<=6s, 跨度<=12s）聚类分级：强灰区（z_eff>=0.85 或连续>=2句且 z_eff>=0.55）
+      标记为 high，并按每视角最多保留 max_high_clusters_per_side 个高优窗防刷屏，其余降为 normal；
+    - 附带预测时间窗、台词文本与 away_info，供下游 AI 听审切片后直接 patch 落轴或忽略。
+    """
+    if not away_borderline:
+        return []
+    out: List[Dict[str, Any]] = []
+    for side in ("A", "B"):
+        raw_list = away_borderline.get(side) or ()
+        if not raw_list:
+            continue
+        metas_self = metas_a if side == "A" else metas_b
+        metas_peer = metas_b if side == "A" else metas_a
+
+        valid_items: List[Dict[str, Any]] = []
+        seen_first_ci: set = set()
+        for cand in raw_list:
+            raw_cis = cand.get("clause_indices") or (
+                [cand["clause_index"]] if cand.get("clause_index") is not None else []
+            )
+            u_cis = [
+                int(ci)
+                for ci in raw_cis
+                if 0 <= int(ci) < len(metas_self)
+                and not metas_self[int(ci)]["is_ono"]
+                and metas_self[int(ci)]["skipped"]
+                and not metas_peer[int(ci)]["skipped"]
+            ]
+            if not u_cis or u_cis[0] in seen_first_ci:
+                continue
+            st = _safe_finite_float(cand.get("start"))
+            en = _safe_finite_float(cand.get("end"))
+            if st is None or en is None or en <= st + 0.04:
+                continue
+            seen_first_ci.add(u_cis[0])
+            first_m = metas_self[u_cis[0]]
+            texts = [str(metas_self[ci]["text"]).strip() for ci in u_cis if str(metas_self[ci]["text"]).strip()]
+            joined_txt = "……".join(texts) if texts else str(first_m["text"]).strip()
+            if not joined_txt:
+                continue
+            tot_phones = sum(int(metas_self[ci]["n_phones"]) for ci in u_cis)
+            ruby_terms: List[Dict[str, str]] = []
+            seen_rt: set = set()
+            for ci in u_cis:
+                for rt in metas_self[ci].get("ruby_terms") or ():
+                    key_rt = (rt.get("surface"), rt.get("reading"))
+                    if key_rt not in seen_rt:
+                        seen_rt.add(key_rt)
+                        ruby_terms.append(rt)
+            spk_str = str(cand.get("speaker") or first_m.get("speaker") or "")
+            valid_items.append({
+                "cand": cand,
+                "u_cis": u_cis,
+                "first_m": first_m,
+                "speaker": spk_str,
+                "text": joined_txt,
+                "start": float(st),
+                "end": float(en),
+                "n_phones": tot_phones,
+                "ruby_terms": ruby_terms,
+                "z_eff": float(cand.get("z_eff", 0.0)),
+            })
+
+        if not valid_items:
+            continue
+
+        # 按说话人分组并在时间上聚类（gap <= 6.0s, 跨度 <= 12.0s），统计连续支持并限额高优窗
+        by_spk: Dict[str, List[Dict[str, Any]]] = {}
+        for it in valid_items:
+            by_spk.setdefault(it["speaker"], []).append(it)
+        clusters: List[List[Dict[str, Any]]] = []
+        for spk_items in by_spk.values():
+            spk_items.sort(key=lambda x: (x["start"], x["end"]))
+            cur_cl: List[Dict[str, Any]] = []
+            cl_st, cl_en = 0.0, 0.0
+            for it in spk_items:
+                if not cur_cl or (it["start"] - cl_en > 6.0) or (max(cl_en, it["end"]) - cl_st > 12.0):
+                    if cur_cl:
+                        clusters.append(cur_cl)
+                    cur_cl = [it]
+                    cl_st, cl_en = it["start"], it["end"]
+                else:
+                    cur_cl.append(it)
+                    cl_en = max(cl_en, it["end"])
+            if cur_cl:
+                clusters.append(cur_cl)
+
+        high_clusters: List[Tuple[float, int]] = []
+        for cl_idx, cl_items in enumerate(clusters):
+            cl_len = len(cl_items)
+            for it in cl_items:
+                it["raw_high"] = (it["z_eff"] >= 0.85) or (cl_len >= 2 and it["z_eff"] >= 0.55)
+            hi_zs = [it["z_eff"] for it in cl_items if it["raw_high"]]
+            if hi_zs:
+                high_clusters.append((max(hi_zs), cl_idx))
+
+        high_clusters.sort(key=lambda x: (-x[0], x[1]))
+        allowed_high_cl = {cl_idx for _, cl_idx in high_clusters[: max(0, int(max_high_clusters_per_side))]}
+
+        for cl_idx, cl_items in enumerate(clusters):
+            keep_high_cl = cl_idx in allowed_high_cl
+            for it in cl_items:
+                cand = it["cand"]
+                first_m = it["first_m"]
+                st_r = round(it["start"], 2)
+                en_r = round(it["end"], 2)
+                is_high = bool(keep_high_cl and it["raw_high"])
+                out.append({
+                    "clause_index": first_m["clause_index"],
+                    "line": first_m["line"],
+                    "speaker": it["speaker"],
+                    "text": it["text"],
+                    "start": st_r,
+                    "end": en_r,
+                    "time_range": f"{_fmt_mmss(st_r)}-{_fmt_mmss(en_r)}",
+                    "duration": round(en_r - st_r, 2),
+                    "n_phones": it["n_phones"],
+                    "mean_score": 0.0,
+                    "reasons": ["away_borderline_audible"],
+                    "worst_token": None,
+                    "ruby_terms": it["ruby_terms"],
+                    "perspective": side,
+                    "away_info": {
+                        "z_eff": round(float(cand.get("z_eff", 0.0)), 2),
+                        "z_h": round(float(cand.get("z_h", cand.get("z_eff", 0.0))), 2),
+                        "z_1": round(float(cand.get("z_1", cand.get("z_eff", 0.0))), 2),
+                        "fov": round(float(cand.get("fov", 0.0)), 2),
+                        "dt": round(float(cand.get("dt", 0.0)), 2),
+                        "seg_z_coh": round(float(cand.get("seg_z_coh", 0.0)), 2),
+                        "drop_reason": str(cand.get("drop_reason", "borderline_z")),
+                        "clause_indices": list(it["u_cis"]),
+                        "suggested_action": "listen_and_patch_insert_if_audible",
+                    },
+                    "priority": "high" if is_high else "normal",
+                })
+    return out
+
+
 def build_multiperspective_audit(
     alignment_tokens: Sequence[Sequence[str]],
     alignment_results_a: Sequence[Dict[str, Any]],
@@ -996,6 +1147,8 @@ def build_multiperspective_audit(
     delta_sec: Optional[float] = None,
     sim_segs: Optional[Sequence[Dict[str, Any]]] = None,
     low_score_threshold: float = -3.20,
+    away_borderline: Optional[Dict[str, Sequence[Dict[str, Any]]]] = None,
+    max_high_away_clusters_per_side: int = 6,
 ) -> Dict[str, Any]:
     """双视角联合声学体检：
     - 仅当某实词句在视角 A 与 B **两侧均被跳过** 时才判 ``skipped_semantic``（消除客视角正常跳过误报）；
@@ -1069,13 +1222,23 @@ def build_multiperspective_audit(
         if reasons:
             suspects.append(_make_suspect_entry(m, reasons, perspective=side, jump_info=jinfo, engulf_info=einfo, overlap_info=oinfo))
 
+    away_suspects = _build_away_borderline_suspects(
+        away_borderline=away_borderline,
+        metas_a=metas_a,
+        metas_b=metas_b,
+        max_high_clusters_per_side=max_high_away_clusters_per_side,
+    )
+    suspects.extend(away_suspects)
+
     suspects.sort(
         key=lambda x: (
             0 if "skipped_semantic" in x["reasons"] else (
-                1 if any(r in x["reasons"] for r in ("isolated_speaker_jump", "internal_gap_stretch", "cross_speaker_engulf", "solo_speaker_overlap")) else 2
+                1 if any(r in x["reasons"] for r in ("isolated_speaker_jump", "internal_gap_stretch", "cross_speaker_engulf", "solo_speaker_overlap")) else (
+                    2 if "away_borderline_audible" in x["reasons"] else 3
+                )
             ),
             0 if x.get("priority") == "high" else 1,
-            x["mean_score"],
+            -float((x.get("away_info") or {}).get("z_eff", 0.0)) if "away_borderline_audible" in x["reasons"] else x["mean_score"],
             x["clause_index"],
         )
     )
@@ -1133,6 +1296,8 @@ def build_multiperspective_audit(
         "semantic_clauses_total": len(chosen),
         "priority_review_count": len(priority_review),
         "suspect_clauses_count": len(suspects),
+        "away_borderline_count": len(away_suspects),
+        "away_borderline_high_count": sum(1 for x in away_suspects if x.get("priority") == "high"),
         "unaligned_speech_gaps_count": len(gaps),
         "priority_review": priority_review,
         "suspect_clauses": suspects,
@@ -1301,11 +1466,13 @@ def export_audit_clips(
                 by_side[s].append(it)
             idx_counter = 0
             for side in ("A", "B"):
+                side_exported = 0
                 for win in _merge_interval_items(
                     by_side[side], merge_gap_sec=merge_gap_sec, max_window_sec=max_window_sec
                 ):
-                    if idx_counter >= max_clips_per_kind:
+                    if side_exported >= max_clips_per_kind:
                         break
+                    side_exported += 1
                     idx_counter += 1
                     _export_window(kind, idx_counter, win, side)
         else:

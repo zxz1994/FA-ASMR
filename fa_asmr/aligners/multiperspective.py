@@ -31,6 +31,7 @@ from fa_asmr.aligners.multipersp_acoustic import (  # noqa: F401
     _prep_phoneme_probs,
     _run_ctc_dp_nb,
     _unmasked_clause_mean_score,
+    _viterbi_refine_sim_segs,
     compute_phoneme_advantage_matrix,
     detect_clean_audio_segments,
     ensure_numba_warmed_up,
@@ -39,6 +40,10 @@ from fa_asmr.aligners.multipersp_acoustic import (  # noqa: F401
 from fa_asmr.aligners.multipersp_segments import (  # noqa: F401
     _build_fg_masks,
     _candidate_dts_at_time,
+    _coop_cross_view_agreement,
+    _decode_audible_hmm,
+    _detect_unilateral_unsynced_clauses,
+    _viterbi_2state_keep_borrow,
     align_away_speaker_by_dt,
     refine_home_segments,
     segment_and_assign_home,

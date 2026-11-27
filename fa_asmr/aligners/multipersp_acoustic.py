@@ -646,8 +646,148 @@ def detect_clean_audio_segments(
                 "dt_AB": float(np.median([x["dt_AB"] for x in its])),
                 "weight": tw, "count": len(its),
             })
-    sim_segs.sort(key=lambda s: (s["A_st"], s["B_st"]))
-    return sim_segs
+    if not sim_segs:
+        return []
+    return _viterbi_refine_sim_segs(feat_A, ph_A, feat_B, ph_B, sim_segs)
+
+
+def _viterbi_refine_sim_segs(
+    feat_A: np.ndarray,
+    ph_A: np.ndarray,
+    feat_B: np.ndarray,
+    ph_B: np.ndarray,
+    raw_segs: Sequence[Dict[str, Any]],
+    bin_sec: float = 1.0,
+    switch_pen: float = 1.2,
+    base_thr: float = 0.045,
+) -> List[Dict[str, Any]]:
+    """用零均值特征相关 + 1D Viterbi 将 FFT 候选偏移解析为 B 轴严格互斥、精确切点的同步段。
+
+    - 未同步/错误偏移的零均值特征相关期望严格为 0.00，天然隔离不同步区间（UNSYNCED=0）；
+    - 双轨均静音的 4s 窗发射差为 0（中性），不会在正常停顿处把同步段切碎；
+    - 每个 B 轴时刻至多归属 1 个唯一的 dt_AB，彻底消除重叠 SimSeg 与 650s 盲目外推。
+    """
+    sorted_s = sorted(raw_segs, key=lambda s: -float(s.get("weight", 1.0)))
+    cand_dts: List[float] = []
+    for s in sorted_s:
+        dt = float(s["dt_AB"])
+        if not any(abs(dt - c) <= 1.2 for c in cand_dts):
+            cand_dts.append(dt)
+    if not cand_dts:
+        return []
+    cand_dts.sort()
+    K = len(cand_dts)
+
+    T_A = int(feat_A.shape[0])
+    T_B = int(feat_B.shape[0])
+    act_A = np.max(ph_A, axis=1) > -3.5
+    act_B = np.max(ph_B, axis=1) > -3.5
+    bin_f = max(1, int(round(bin_sec / FRAME_SEC)))
+    win_f = max(bin_f, int(round(4.0 / FRAME_SEC)))
+    n_bins = max(1, T_B // bin_f)
+
+    # E[g, 0] = 0.0 (UNSYNCED), E[g, k+1] = local zero-mean correlation - base_thr
+    # 先对每个 lag 独立算 4s 窗均值再跨 lag 取 max，彻底消除逐帧 max 的正偏置 (E[max]>0)
+    E = np.zeros((n_bins, K + 1), dtype=np.float64)
+    for k, dt in enumerate(cand_dts):
+        sh_f = int(round(dt / FRAME_SEC))
+        lag_cs: List[np.ndarray] = []
+        for lag in (-1, 0, 1):
+            off = sh_f + lag
+            c_arr = np.zeros(T_B, dtype=np.float64)
+            b0 = max(0, -off)
+            b1 = min(T_B, T_A - off)
+            if b1 > b0:
+                c_arr[b0:b1] = np.mean(feat_A[b0 + off : b1 + off] * feat_B[b0:b1], axis=1)
+            lag_cs.append(np.concatenate([[0.0], np.cumsum(c_arr)]))
+
+        for g in range(n_bins):
+            b_mid = g * bin_f + bin_f // 2
+            a_mid = b_mid + sh_f
+            if a_mid < 0 or a_mid >= T_A:
+                E[g, k + 1] = -1e6
+                continue
+            f0 = max(0, b_mid - win_f // 2)
+            f1 = min(T_B, f0 + win_f)
+            a0 = max(0, f0 + sh_f)
+            a1 = min(T_A, f1 + sh_f)
+            if f1 - f0 < 25 or a1 - a0 < 25:
+                E[g, k + 1] = -1e6
+                continue
+            n_act = int(np.sum(act_B[f0:f1])) + int(np.sum(act_A[a0:a1]))
+            if n_act < 10:
+                E[g, k + 1] = 0.0
+            else:
+                inv_len = 1.0 / float(f1 - f0)
+                c_val = max((cs[f1] - cs[f0]) * inv_len for cs in lag_cs)
+                E[g, k + 1] = c_val - base_thr
+
+    dp = np.full((n_bins, K + 1), -1e12, dtype=np.float64)
+    bp = np.zeros((n_bins, K + 1), dtype=np.int32)
+    dp[0] = E[0]
+    for g in range(1, n_bins):
+        prev = dp[g - 1]
+        best_any_idx = int(np.argmax(prev))
+        best_any_val = float(prev[best_any_idx]) - switch_pen
+        # Second-best state for O(K) exact transition
+        if K >= 1:
+            tmp = prev.copy()
+            tmp[best_any_idx] = -1e18
+            second_idx = int(np.argmax(tmp))
+            second_val = float(prev[second_idx]) - switch_pen
+        else:
+            second_idx, second_val = 0, -1e18
+        for s in range(K + 1):
+            stay_v = float(prev[s])
+            sw_idx = second_idx if s == best_any_idx else best_any_idx
+            sw_val = second_val if s == best_any_idx else best_any_val
+            if stay_v >= sw_val:
+                dp[g, s] = stay_v + E[g, s]
+                bp[g, s] = s
+            else:
+                dp[g, s] = sw_val + E[g, s]
+                bp[g, s] = sw_idx
+
+    path = np.zeros(n_bins, dtype=np.int32)
+    path[-1] = int(np.argmax(dp[-1]))
+    for g in range(n_bins - 2, -1, -1):
+        path[g] = bp[g + 1, path[g + 1]]
+
+    dur_A = float(T_A * FRAME_SEC)
+    dur_B = float(T_B * FRAME_SEC)
+    refined: List[Dict[str, Any]] = []
+    g = 0
+    while g < n_bins:
+        st_s = int(path[g])
+        if st_s == 0:
+            g += 1
+            continue
+        g0 = g
+        while g < n_bins and int(path[g]) == st_s:
+            g += 1
+        g1 = g
+        dt = cand_dts[st_s - 1]
+        seg_e = float(np.sum(E[g0:g1, st_s]))
+        if (g1 - g0) >= 6 and seg_e > 1.0:
+            b_st = float(g0 * bin_sec)
+            b_en = min(dur_B, float(g1 * bin_sec))
+            a_st = max(0.0, b_st + dt)
+            a_en = min(dur_A, b_en + dt)
+            if a_en > a_st + 2.0 and b_en > b_st + 2.0:
+                refined.append({
+                    "A_st": a_st, "A_en": a_en,
+                    "B_st": b_st, "B_en": b_en,
+                    "dt_AB": dt, "weight": seg_e, "count": int(g1 - g0),
+                })
+
+    if not refined:
+        # 极端短轨回退：保留原始 FFT 聚类结果避免空退化
+        out_fb = list(raw_segs)
+        out_fb.sort(key=lambda s: (s["A_st"], s["B_st"]))
+        return out_fb
+
+    refined.sort(key=lambda s: (s["A_st"], s["B_st"]))
+    return refined
 
 
 
