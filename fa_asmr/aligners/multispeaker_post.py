@@ -726,9 +726,6 @@ def post_process_and_merge_streams(
                 if spk_c is not None and spk_n is not None and spk_c != spk_n:
                     break
                 gap_cn = st_n - en_c
-                # 严禁跨大倒跳负间隔强行拼接非连续时段
-                if gap_cn < -0.50:
-                    break
                 dur_n = max(0.10, en_n - st_n)
                 vis_n = _visible_len(blk_n)
                 vis_merged = _visible_len(blk_merged)

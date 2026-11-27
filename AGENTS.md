@@ -182,6 +182,7 @@ python fa_asmr_cli.py --audio ./01_A.wav --audio-b ./01_B.wav --script ./01.txt 
    - **孤立 1~2 句未录删戏句（确认相邻句时间戳本身准确）**：`python tools/compact_subs.py patch --srt "./字幕（日文）/01.srt" --delete 114,115`；
    - **单句起止拉伸（`internal_gap_stretch`）或短称呼跳位（`isolated_speaker_jump`）**：听审确认真实起止秒数后，`python tools/compact_subs.py patch --srt "./字幕（日文）/02.srt" --cue 65 --end 411.5`（支持浮点秒数或 `HH:MM:SS,mmm`，改时间后自动按时间重排）；
    - **单句简短即兴加词（`unaligned_speech_gaps`）**：`python tools/compact_subs.py patch --srt "./字幕（日文）/03.srt" --start 192.4 --end 194.1 --speaker "文乃" --insert-text "はいっ……"`；
+   - **双视角客场灰区疑似可听句（`away_borderline_audible`）**：双视角体检会把处于已验证同步段内、存在微弱声学痕迹但未达自动直出线的客视角句归入 `away_borderline_audible`（附 `away_info`：`z_eff`、`fov`、预测时间窗与原台词文本，且已严格排除单侧删剪/无同步段/无遮蔽静音区）；听审对应 `perspective` 的 `clip_wav`（必要时辅读分离轨 `_K1/_K2`）后，**确有清晰人声**则按实听精确起止时间执行 `compact_subs.py patch --insert-text` 补入该视角字幕（注意：若对侧主视角本身存在偏移，应以实听时间为准而非盲信预测窗），**听不清或无声则直接跳过**；
    - 多轨多处修补也可一次性写入 `patch_ops.json`，执行 `python tools/compact_subs.py patch --sub-dir ./字幕（日文） --ops-json ./patch_ops.json`（同一轨内所有 `cue` 均按修改前原序号定位，互不干扰偏移）。
 2. **L3 重大结构性错位 → 改 `.txt` + 平移 `by_line` + `--only` 局部重跑**：
    - 仅当多处连续删戏/漏本导致大范围连锁错位、手工修轴成本高于重跑时：修改清洗台本 `.txt`（若有漏查错读汉字一并补入 `ruby_fixes.json`）；

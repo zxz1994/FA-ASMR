@@ -989,6 +989,40 @@ class TestPerSpeakerDtUtteranceHMMAndSharedRepair(unittest.TestCase):
         self.assertTrue(any("みお前" in c for c in pr_bl[0].get("context_before", ())))
         self.assertTrue(any("みお後" in c for c in pr_bl[0].get("context_after", ())))
 
+    def test_export_audit_clips_dual_perspective_fair_cap(self):
+        """Dual-perspective export_audit_clips must keep total <= max_clips_per_kind
+        while guaranteeing Perspective B a fair share (never starved by A)."""
+        import os
+        import tempfile
+        import soundfile as sf
+        from fa_asmr.pipeline.audit import export_audit_clips
+
+        with tempfile.TemporaryDirectory() as td:
+            sr = 16000
+            wav_a = os.path.join(td, "track_A.wav")
+            wav_b = os.path.join(td, "track_B.wav")
+            sig = np.zeros((sr * 120, 2), dtype=np.float32)
+            sf.write(wav_a, sig, sr)
+            sf.write(wav_b, sig, sr)
+
+            # A has 8 separated suspect windows; B has 6 separated suspect windows; cap=6 -> 3 A + 3 B!
+            suspects = [
+                {"clause_index": i, "line": i + 1, "speaker": "A", "text": "x", "start": float(i * 12 + 2), "end": float(i * 12 + 4), "perspective": "A", "priority": "high"}
+                for i in range(8)
+            ] + [
+                {"clause_index": 100 + i, "line": 101 + i, "speaker": "B", "text": "y", "start": float(i * 12 + 2), "end": float(i * 12 + 4), "perspective": "B", "priority": "high"}
+                for i in range(6)
+            ]
+            rep = {"suspect_clauses": suspects, "unaligned_speech_gaps": [], "priority_review": []}
+            n = export_audit_clips(
+                wav_a, rep, os.path.join(td, "clips"),
+                max_clips_per_kind=6, audio_path_b=wav_b, priority_only=True, compact_clips=True,
+            )
+            self.assertEqual(n, 6)
+            clips = rep["review_clips"]
+            self.assertEqual(sum(1 for c in clips if c["perspective"] == "A"), 3)
+            self.assertEqual(sum(1 for c in clips if c["perspective"] == "B"), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

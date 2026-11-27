@@ -1464,15 +1464,30 @@ def export_audit_clips(
             for it in items:
                 s = "B" if str(it.get("perspective", "A")).upper() == "B" else "A"
                 by_side[s].append(it)
+            wins_a = _merge_interval_items(
+                by_side["A"], merge_gap_sec=merge_gap_sec, max_window_sec=max_window_sec
+            )
+            wins_b = _merge_interval_items(
+                by_side["B"], merge_gap_sec=merge_gap_sec, max_window_sec=max_window_sec
+            )
+            # 双视角公平配额：总上限仍受 max_clips_per_kind 约束（防切片翻倍），但 A/B 各保底一半名额，
+            # 某侧用不完的名额自动回补给另一侧，彻底避免 A 侧占满预算导致 B 侧饿死。
+            cap_tot = max(0, int(max_clips_per_kind))
+            half_b = cap_tot // 2
+            half_a = cap_tot - half_b
+            take_a = min(len(wins_a), half_a)
+            take_b = min(len(wins_b), half_b)
+            rem = cap_tot - (take_a + take_b)
+            if rem > 0:
+                if take_a < len(wins_a):
+                    add_a = min(rem, len(wins_a) - take_a)
+                    take_a += add_a
+                    rem -= add_a
+                if rem > 0 and take_b < len(wins_b):
+                    take_b += min(rem, len(wins_b) - take_b)
             idx_counter = 0
-            for side in ("A", "B"):
-                side_exported = 0
-                for win in _merge_interval_items(
-                    by_side[side], merge_gap_sec=merge_gap_sec, max_window_sec=max_window_sec
-                ):
-                    if side_exported >= max_clips_per_kind:
-                        break
-                    side_exported += 1
+            for side, sel_wins in (("A", wins_a[:take_a]), ("B", wins_b[:take_b])):
+                for win in sel_wins:
                     idx_counter += 1
                     _export_window(kind, idx_counter, win, side)
         else:
