@@ -222,6 +222,8 @@ def post_process_and_merge_streams(
     merge_ono_gap: float,
     log_callback: Optional[Callable[[str], None]] = None,
     return_independent_rl: bool = False,
+    keep_script_lines: bool = False,
+    syntax_tagger: Any = None,
 ) -> Union[List[Dict[str, Any]], Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]]:
     def log(msg: str):
         if log_callback:
@@ -337,7 +339,10 @@ def post_process_and_merge_streams(
 
         if enable_resegment:
             from fa_asmr.text.resegment import apply_punctuation_resegment as _reseg
-            sub_rl = _reseg(sub_rl, sub_rl_time, frame_sec=0.02, thr_frames=50, max_line_chars=22)
+            sub_rl = _reseg(
+                sub_rl, sub_rl_time, frame_sec=0.02, thr_frames=50, max_line_chars=22,
+                tagger=syntax_tagger,
+            )
             # 若重分段把行中单假名口吃（如「…、き、\n綺麗…」）切在了上一行末尾，将其并回下一行行首
             _k_nl = 0
             while _k_nl < len(sub_rl):
@@ -725,18 +730,30 @@ def post_process_and_merge_streams(
                 # 严禁将不同说话人组合（例如多人齐声【A、B】与单人【A】）聚合进同一行，避免前缀误覆盖
                 if spk_c is not None and spk_n is not None and spk_c != spk_n:
                     break
+                # 保留台本原断句模式：严格禁止跨原台本行聚合
+                if keep_script_lines and lg_n != last_lg:
+                    break
                 gap_cn = st_n - en_c
                 dur_n = max(0.10, en_n - st_n)
                 vis_n = _visible_len(blk_n)
                 vis_merged = _visible_len(blk_merged)
 
                 # 判断同角色相邻句是否可以聚合：
+                # 0) 非重叠区下，前句已以强终结符收尾且跨原台本行、且两句均非极短碎屑 -> 禁止跨句末粘连
+                is_unfin = _ends_unfinished(blk_merged)
+                if (
+                    not is_unfin
+                    and lg_n != last_lg
+                    and not (is_ov_c or is_ov_n)
+                    and vis_merged >= 5
+                    and vis_n >= 5
+                ):
+                    break
                 # 1) 跨台本行（即使行号因舞台词、环境音或轮次跳跃），只要声学停顿短 (gap <= 0.65s，或重叠区 gap <= 0.85s)
                 # 2) 同一台本行且停顿较短 (gap <= 0.85s)
                 # 3) 极短的碎屑词（如短于 1.0s 或 <= 4 字的喘息/感叹/接话），只要 gap <= 1.10s 必须吸纳，避免单独成行闪退
                 # 4) ASMR 慢语速语义未完结短前缀（<= 8 字且非 。！？ 结尾，或同台本行未完结），在无其他角色插话时放宽至 gap <= 1.65s；
                 #    若为极短悬念短语（<= 6 字且合后 <= 18 字），容忍至 gap <= 2.25s（如「それまで……」「ガマン……」「私も……」「ガマン、するから……」）
-                is_unfin = _ends_unfinished(blk_merged)
                 no_other_int = (gap_cn <= 2.25 and is_unfin and not _other_stream_intervenes(sid, en_c, st_n))
                 slow_unfinished_merge = no_other_int and (
                     (gap_cn <= 1.65 and (vis_merged + vis_n) <= 32 and (vis_merged <= 8 or lg_n == last_lg))

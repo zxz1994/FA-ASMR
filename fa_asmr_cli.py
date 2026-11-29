@@ -754,9 +754,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="字幕行尾自然延长秒数（默认 1.2，传 0 关闭）",
     )
     p.add_argument("--no-silence-snap", action="store_true", help="关闭静音吸附")
-    p.add_argument("--no-resegment", action="store_true", help="关闭标点驱动重分段")
+    p.add_argument("--no-resegment", action="store_true", help="关闭语法/标点驱动重分段")
     p.add_argument("--no-ono-gate", action="store_true", help="关闭拟声词守门")
     p.add_argument("--no-merge-short", action="store_true", help="关闭短句智能合并")
+    p.add_argument(
+        "--keep-script-lines",
+        action="store_true",
+        help="严格保留台本原始换行断句（关闭自动重分段与跨行合并）",
+    )
     p.add_argument("--output-dir", help="自定义字幕输出目录（默认输出到各音频同级目录）")
     p.add_argument(
         "--audit",
@@ -1162,9 +1167,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     persist_gpu=is_batch,
                     line_end_extend=args.line_end_extend,
                     enable_silence_snap=not args.no_silence_snap,
-                    enable_resegment=not args.no_resegment,
+                    enable_resegment=(not args.no_resegment) and (not args.keep_script_lines),
                     enable_ono_gate=not args.no_ono_gate,
-                    enable_merge_short=not args.no_merge_short,
+                    enable_merge_short=(not args.no_merge_short) and (not args.keep_script_lines),
+                    keep_script_lines=bool(args.keep_script_lines),
                     enable_multi_order=(t_mode in ("multi_speaker", "multi_persp")),
                     audio_path_b=t.get("audio_b"),
                     output_dir=args.output_dir,

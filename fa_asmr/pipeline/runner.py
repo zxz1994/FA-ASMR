@@ -343,8 +343,13 @@ def _finalize_post_rl(
     merge_ono_gap: float,
     log,
     side_label: str = "",
+    keep_script_lines: bool = False,
+    syntax_tagger: Any = None,
 ):
-    """回填对齐时间戳并执行多流归并 / 标点重分段 / 短句合并 / 拟声守门。"""
+    """回填对齐时间戳并执行多流归并 / 语法重分段 / 短句合并 / 拟声守门。"""
+    if keep_script_lines:
+        enable_resegment = False
+        enable_merge_short = False
     rl = copy.deepcopy(base_rl)
     for i, result in enumerate(align_res):
         if i in token_to_index_map and not result.get("skipped") and "start" in result and "end" in result:
@@ -369,6 +374,8 @@ def _finalize_post_rl(
             merge_ono_gap=merge_ono_gap,
             log_callback=log,
             return_independent_rl=True,
+            keep_script_lines=keep_script_lines,
+            syntax_tagger=syntax_tagger,
         )
     else:
         if enable_multi_order and enable_ono_gate:
@@ -386,7 +393,7 @@ def _finalize_post_rl(
                 log_callback=log,
             )
 
-        # ---- 标点驱动重分段（候选=标点，证据=两侧 CTC blank 间隔；标点保留） ----
+        # ---- 语法 × 声学联合重分段（UniDic 语法边界 + CTC 声学停顿 DP；标点保留） ----
         if enable_resegment:
             from fa_asmr.text.resegment import apply_punctuation_resegment as _reseg
             rl_time = {}
@@ -400,10 +407,16 @@ def _finalize_post_rl(
                 ):
                     rl_time[ri] = (float(r["original_start"]), float(r["original_end"]))
             n_before = sum(1 for it in rl if it.get("orig") == "\n") + 1
-            rl = _reseg(rl, rl_time, frame_sec=0.02, thr_frames=50, max_line_chars=22)
+            rl = _reseg(
+                rl, rl_time, frame_sec=0.02, thr_frames=50, max_line_chars=22,
+                tagger=syntax_tagger,
+            )
             n_after = sum(1 for it in rl if it.get("orig") == "\n") + 1
             pfx = f"[{side_label}] " if side_label else ""
-            log(f"  ✨ {pfx}标点重分段: {n_before} → {n_after} 行（标点保留）")
+            log(f"  ✨ {pfx}智能语法重分段: {n_before} → {n_after} 行（标点保留）")
+        elif keep_script_lines:
+            pfx = f"[{side_label}] " if side_label else ""
+            log(f"  ✨ {pfx}已保留台本原断句（跳过重分段与短句合并）")
 
         # ---- 短句合并：把 resegment 切碎的相邻短句重新合并 ----
         if enable_merge_short:
@@ -609,11 +622,12 @@ def run_pipeline(
     enable_resegment=True,
     enable_ono_gate=True,
     enable_merge_short=True,
-    merge_short_chars=20,
+    merge_short_chars=24,
     merge_short_gap=1.5,
     merge_ono_chars=40,
     merge_ono_gap=2.5,
     enable_multi_order=False,
+    keep_script_lines: bool = False,
     audio_path_b: Optional[str] = None,
     output_dir: Optional[str] = None,
     summary_out: Optional[Dict[str, Any]] = None,
@@ -829,6 +843,8 @@ def run_pipeline(
         if output_dir:
             os.makedirs(output_dir, exist_ok=True)
 
+        _syntax_tagger = getattr(_ann_inst, "_tagger", None) if _ann_inst is not None else None
+
         def _post(base_rl, align_res, side_label: str = ""):
             return _finalize_post_rl(
                 base_rl=base_rl,
@@ -845,6 +861,8 @@ def run_pipeline(
                 merge_ono_gap=merge_ono_gap,
                 log=log,
                 side_label=side_label,
+                keep_script_lines=keep_script_lines,
+                syntax_tagger=_syntax_tagger,
             )
 
         if audio_path_b and _mp_meta is not None:

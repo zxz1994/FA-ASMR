@@ -49,6 +49,92 @@ _WEAK_COMMA_CHARS = set("、，,・")
 _NO_SPACE_AFTER = set("、，,・…‥.―—「『（([【《〈“‘」』）)]】》〉”’~～〜ーっッ゛゜")
 _NO_SPACE_BEFORE = set("、。！？!?,，.・…‥」』）)]】》〉”’ーっッゃゅょゎぁぃぅぇぉャュョヮァィゥェォ~～〜゛゜")
 _RUBY_SURFACE_RE = re.compile(r"\{([^|]+)\|[^}]+\}")
+_DISPLAY_WORD_RE = re.compile(r"[\u3041-\u309F\u30A0-\u30FF\u4E00-\u9FFF\u3400-\u4DBF々A-Za-z0-9Ａ-Ｚａ-ｚ０-９ー]")
+
+
+def _display_word_chars(result_list: List[Dict[str, Any]], start: int, end: int) -> int:
+    """统计 [start, end) 在字幕中的可见正文字符数（汉字/假名/字母数字，不含标点）。"""
+    cnt = 0
+    for i in range(start, end):
+        surf = _visible_surface(result_list[i])
+        if surf:
+            cnt += len(_DISPLAY_WORD_RE.findall(surf))
+    return cnt
+
+
+def _coalesce_intact_lines(
+    result_list: List[Dict[str, Any]],
+    merged_clauses: List[tuple],
+    max_intact_display_chars: int = 24,
+) -> List[tuple]:
+    """保护已由重分段或原台本保留的合理整行不被行内弱逗号重新劈碎。
+
+    仅当同一行（未跨 \\n）内的若干非空子句满足：
+    1) 说话人一致且均为非拟声实词；
+    2) 行内无中置强句末标点（。！？!?）；
+    3) 整行可见正文字符数 <= max_intact_display_chars；
+    才将其视作一个完整单元，避免把如「私は沈黙に、包まれていたい。」再按逗号切开。
+    """
+    if len(merged_clauses) <= 1:
+        return merged_clauses
+
+    out: List[tuple] = []
+    n = len(merged_clauses)
+    i = 0
+    while i < n:
+        # 收集属于同一个物理行（直到遇到含 \n 的子句）的连续子句下标
+        line_end_i = i
+        while line_end_i < n:
+            s_k, e_k, _ = merged_clauses[line_end_i]
+            has_nl = any(result_list[p].get("orig") == "\n" for p in range(s_k, e_k))
+            if has_nl:
+                break
+            line_end_i += 1
+        grp_end = min(n - 1, line_end_i)
+
+        if grp_end == i:
+            out.append(merged_clauses[i])
+            i += 1
+            continue
+
+        # 检查整行是否适合作为一个完整不可拆单元保留
+        grp_s = merged_clauses[i][0]
+        grp_e = merged_clauses[grp_end][1]
+        can_keep_intact = True
+        if _display_word_chars(result_list, grp_s, grp_e) > max_intact_display_chars:
+            can_keep_intact = False
+        else:
+            ref_spk = None
+            for k in range(i, grp_end + 1):
+                s_k, e_k, is_po = merged_clauses[k]
+                if is_po:
+                    can_keep_intact = False
+                    break
+                mk = _clause_meta(result_list, s_k, e_k)
+                if mk["easy"] or mk["chars"] == 0:
+                    can_keep_intact = False
+                    break
+                if mk["spk"] is not None:
+                    if ref_spk is None:
+                        ref_spk = mk["spk"]
+                    elif mk["spk"] != ref_spk:
+                        can_keep_intact = False
+                        break
+                if mk["first_spk"] is not None and ref_spk is not None and mk["first_spk"] != ref_spk:
+                    can_keep_intact = False
+                    break
+                # 若非本行最后一个子句已经以强句末标点（。！？）收束，则保留切点不强合
+                if k < grp_end and mk["has_terminal"]:
+                    can_keep_intact = False
+                    break
+
+        if can_keep_intact:
+            out.append((grp_s, grp_e, False))
+        else:
+            out.extend(merged_clauses[i:grp_end + 1])
+        i = grp_end + 1
+
+    return out
 
 
 def _visible_chars(result_list: List[Dict[str, Any]], start: int, end: int) -> int:
@@ -345,6 +431,13 @@ def merge_short_lines(
         merged_clauses.append((s, e, False))
         idx += 1
 
+    # 保护已合理成型的整行（≤24 可见字、无中置句号）不被行内弱逗号重新劈碎
+    merged_clauses = _coalesce_intact_lines(
+        result_list,
+        merged_clauses,
+        max_intact_display_chars=max(24, int(max_chars) + 4),
+    )
+
     metas = [_clause_meta(result_list, s, e) for (s, e, _) in merged_clauses]
     n = len(metas)
 
@@ -385,8 +478,51 @@ def merge_short_lines(
             lim_c, lim_g = ((ono_max_chars, ono_max_gap) if both_easy
                             else (max_chars, max_gap))
 
+            # 判据 0：禁止将「已完结的非拟声实词句」跨句末标点粘进下一句（杜绝「所包裹 静谧而安稳的时间…」）
+            if not both_easy and m_prev["has_terminal"]:
+                # 原台本已以句号/问号/感叹号结束并换行：
+                # 仅对极短碎句应答（两侧均 <= 4 且合计 <= 8，如「どち？」「はい。」）放行，
+                # 其余正常句子或上句残尾与下一句严格断行。
+                if m_prev["has_script_nl"]:
+                    is_tiny_pair = (
+                        not spk_changed
+                        and cur_chars <= 4
+                        and m_next["chars"] <= 4
+                        and (cur_chars + m_next["chars"] <= 8)
+                    )
+                    if not is_tiny_pair:
+                        break
+                else:
+                    # 同一台本行内的两个完整句：仅极短连读（合计 <= 14 且停顿 <= 0.55s）才合并
+                    raw_g_term = (
+                        (m_next["st"] - m_prev["en"])
+                        if (m_prev["en"] is not None and m_next["st"] is not None)
+                        else 999.0
+                    )
+                    if spk_changed or (cur_chars + m_next["chars"] > 14) or (raw_g_term > 0.55):
+                        break
+            if (
+                not both_easy
+                and m_prev["has_expressive"]
+                and m_prev["has_script_nl"]
+                and cur_chars >= 6
+                and m_next["chars"] >= 6
+            ):
+                break
+
+            # 同台本行内「弱逗号未完结 + 同句收束句尾」给予适度宽容，避免甩出孤立短残尾
+            same_sentence_finish = (
+                not both_easy
+                and not spk_changed
+                and m_prev["is_weak_comma"]
+                and not m_prev["has_script_nl"]
+                and m_next["is_sent_end"]
+            )
+            eff_lim_c = (lim_c + 6) if same_sentence_finish else lim_c
+            eff_lim_g = max(lim_g, 1.80) if same_sentence_finish else lim_g
+
             # 判据 ①：累积后总字数
-            if cur_chars + m_next["chars"] > lim_c:
+            if cur_chars + m_next["chars"] > eff_lim_c:
                 break
 
             # 判据 ②：本子句末字 end -> 下一子句首字 start 的真实停顿
@@ -394,7 +530,7 @@ def merge_short_lines(
                 break
             raw_gap = m_next["st"] - m_prev["en"]
             gap = raw_gap + (1.0 if spk_changed else 0.0)
-            if gap > lim_g:
+            if gap > eff_lim_g:
                 break
 
             # 判据 ②b（多人模式跨角色避让）：两子句间存在停顿且缝隙内夹着他方角色发言时禁止合并

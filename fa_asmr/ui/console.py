@@ -92,6 +92,7 @@ class StudioConsoleUI:
         self.dev_var = tk.StringVar(value="cuda" if ctx.cuda_ok else "cpu")
         self.end_extend_var = tk.StringVar(value="1.2")
         self.ono_gate_var = tk.BooleanVar(value=True)
+        self.smart_resegment_var = tk.BooleanVar(value=True)
         self.multi_order_var = tk.BooleanVar(value=False)
         self.multi_persp_var = tk.BooleanVar(value=False)
 
@@ -101,6 +102,7 @@ class StudioConsoleUI:
             (self.dev_var, "dev", str),
             (self.end_extend_var, "end_extend", str),
             (self.ono_gate_var, "ono_gate", lambda v: v in (True, "true", "True", 1, "1")),
+            (self.smart_resegment_var, "smart_resegment", lambda v: v in (True, "true", "True", 1, "1")),
             (self.multi_order_var, "multi_order", lambda v: v in (True, "true", "True", 1, "1")),
             (self.multi_persp_var, "multi_persp", lambda v: v in (True, "true", "True", 1, "1")),
         ]
@@ -405,6 +407,19 @@ class StudioConsoleUI:
             bg=BG_RAIL, pil_ok=bool(self.ctx.pil),
         )
         self.ono_switch.pack(side=tk.RIGHT, padx=(_s(6), 0))
+
+        reseg_row = tk.Frame(rail_body, bg=BG_RAIL)
+        reseg_row.pack(fill=tk.X, pady=(0, _s(10)))
+        self.reseg_lbl = tk.Label(
+            reseg_row, text=tr("check_smart_resegment"), font=(FONT, 8),
+            fg=TEXT_PRI, bg=BG_RAIL, anchor="w", wraplength=_s(192), justify=tk.LEFT,
+        )
+        self.reseg_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.reseg_switch = ToggleSwitch(
+            reseg_row, self.smart_resegment_var, command=self._save_settings,
+            bg=BG_RAIL, pil_ok=bool(self.ctx.pil),
+        )
+        self.reseg_switch.pack(side=tk.RIGHT, padx=(_s(6), 0))
 
         self.dev_lbl = tk.Label(
             rail_body, text=tr("label_device"), font=(FONT, 8), fg=TEXT_SEC, bg=BG_RAIL,
@@ -846,6 +861,7 @@ class StudioConsoleUI:
         self.ext_title_lbl.configure(text=tr("label_end_extend"))
         self.ext_unit_lbl.configure(text=tr("label_sec"))
         self.ono_lbl.configure(text=tr("check_ono_gate"))
+        self.reseg_lbl.configure(text=tr("check_smart_resegment"))
         self.dev_lbl.configure(text=tr("label_device"))
         self.help_btn.configure(text=f"?  {tr('btn_show_guide')}")
 
@@ -876,6 +892,7 @@ class StudioConsoleUI:
         self.scope_header.set_running(running)
         self.progress_gauge.set_running(running)
         self.ono_switch.set_disabled(running)
+        self.reseg_switch.set_disabled(running)
         self.dev_seg.set_disabled(running)
         state = tk.DISABLED if running else tk.NORMAL
         self.add_btn.configure(state=state)
@@ -955,12 +972,16 @@ class StudioConsoleUI:
                             tr("status_progress_step", current=idx + 1, total=total, message=message),
                         )
 
+                    _smart_reseg = bool(self.smart_resegment_var.get())
                     ok, _output, error = self.ctx.run_pipeline(
                         script_path=item["script"], audio_path=item["audio"],
                         lora_path=self.ctx.lora_path, log_callback=self.append_log, progress_callback=_pct,
                         dev=self.dev_var.get(), vram_chunk=DEFAULT_VRAM_CHUNK, persist_gpu=True,
                         line_end_extend=end_extend, enable_silence_snap=True,
-                        enable_resegment=True, enable_ono_gate=bool(self.ono_gate_var.get()),
+                        enable_resegment=_smart_reseg,
+                        enable_merge_short=_smart_reseg,
+                        keep_script_lines=not _smart_reseg,
+                        enable_ono_gate=bool(self.ono_gate_var.get()),
                         enable_multi_order=current in ("multi_speaker", "multi_persp"),
                         audio_path_b=item.get("audio_b") if current == "multi_persp" else None,
                     )

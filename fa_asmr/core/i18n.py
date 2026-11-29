@@ -64,9 +64,9 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "en": "FA-ASMR · Forced Alignment Studio",
     },
     "banner_badge": {
-        "zh": "v2.5.0",
-        "ja": "v2.5.0",
-        "en": "v2.5.0",
+        "zh": "v2.7.0",
+        "ja": "v2.7.0",
+        "en": "v2.7.0",
     },
     "banner_title": {
         "zh": "FA-ASMR",
@@ -381,6 +381,11 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "zh": "剔除脱落拟声词 (Ono-Gate)",
         "ja": "脱落擬音語の除去 (Ono-Gate)",
         "en": "Filter Dropped Onomatopoeia (Ono-Gate)",
+    },
+    "check_smart_resegment": {
+        "zh": "语法智能断句与合并",
+        "ja": "文法ベース自動改行・結合",
+        "en": "Smart Syntax Line-Break & Merge",
     },
     "adv_expand": {
         "zh": "高级设置  ＋",
