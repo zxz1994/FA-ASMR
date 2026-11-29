@@ -109,61 +109,60 @@ def run_multiperspective_pipeline(
     # ── 初始全角色探针（A/B 双视角 nogil 双线程并行解码，100% 逐比特无损）──
     probe_A: Dict[str, Dict[int, List[Dict[str, Any]]]] = {}
     probe_B: Dict[str, Dict[int, List[Dict[str, Any]]]] = {}
-    if len(spk_to_clauses) >= 2:
-        n_tok = sum(len(t) for t in alignment_tokens)
 
-        def _probe_multi_side(ctx_side: Dict[str, Any]) -> Dict[int, List[Dict[str, Any]]]:
-            flat_init, _ = align_multispeaker_or_reordered(
-                audio_path="",
+    def _probe_side(
+        ctx_side: Dict[str, Any], coop_side: torch.Tensor, indices: List[int],
+    ) -> Dict[int, List[Dict[str, Any]]]:
+        if len(spk_to_clauses) == 1:
+            return _align_subset_clauses(
+                sub_indices=indices,
                 alignment_tokens=alignment_tokens,
-                line_group=list(line_group),
-                ono_clause_flags=list(ono_clause_flags),
-                clause_speakers=list(clause_speakers),
-                lora_path=None,
-                dev="auto",
-                vram_chunk=3000,
+                line_group=line_group,
+                ono_clause_flags=ono_clause_flags,
                 enable_silence_snap=enable_silence_snap,
-                enable_ono_gate=enable_ono_gate,
-                blank_punct_mask=[False] * (n_tok + 1),
-                log_callback=None,
+                acoustic_ctx=ctx_side,
+                custom_emission_2d=coop_side,
+                enable_ono_skip=enable_ono_gate,
                 enable_word_skip=enable_word_skip,
                 word_skip_token_penalty=word_skip_token_penalty,
-                acoustic_ctx=ctx_side,
                 clause_surfaces=clause_surfaces,
+                clause_speakers=clause_speakers,
             )
-            return _group_results_by_clause(alignment_tokens, flat_init)
 
-        with ThreadPoolExecutor(max_workers=2) as ex:
-            fut_A = ex.submit(_probe_multi_side, ctx_A)
-            fut_B = ex.submit(_probe_multi_side, ctx_B)
-            grp_A = fut_A.result()
-            grp_B = fut_B.result()
-        for sp, cl in spk_to_clauses.items():
-            probe_A[sp] = {ci: grp_A[ci] for ci in cl}
-            probe_B[sp] = {ci: grp_B[ci] for ci in cl}
-    else:
-        for sp, cl in spk_to_clauses.items():
-            def _probe_single_side(ctx_side: Dict[str, Any], coop_t: torch.Tensor) -> Dict[int, List[Dict[str, Any]]]:
-                return _align_subset_clauses(
-                    sub_indices=cl,
-                    alignment_tokens=alignment_tokens,
-                    line_group=list(line_group),
-                    ono_clause_flags=list(ono_clause_flags),
-                    enable_silence_snap=enable_silence_snap,
-                    acoustic_ctx=ctx_side,
-                    custom_emission_2d=coop_t,
-                    enable_ono_skip=enable_ono_gate,
-                    enable_word_skip=enable_word_skip,
-                    word_skip_token_penalty=word_skip_token_penalty,
-                    clause_surfaces=clause_surfaces,
-                    clause_speakers=list(clause_speakers),
-                )
+        tokens = [alignment_tokens[i] for i in indices]
+        flat, _ = align_multispeaker_or_reordered(
+            audio_path="",
+            alignment_tokens=tokens,
+            line_group=[line_group[i] for i in indices],
+            ono_clause_flags=[ono_clause_flags[i] for i in indices],
+            clause_speakers=[clause_speakers[i] if i < len(clause_speakers) else () for i in indices],
+            lora_path=None,
+            dev="auto",
+            vram_chunk=3000,
+            enable_silence_snap=enable_silence_snap,
+            enable_ono_gate=enable_ono_gate,
+            blank_punct_mask=[False] * (1 + sum(map(len, tokens))),
+            log_callback=None,
+            enable_word_skip=enable_word_skip,
+            word_skip_token_penalty=word_skip_token_penalty,
+            acoustic_ctx=ctx_side,
+            clause_surfaces=[clause_surfaces[i] if i < len(clause_surfaces) else "" for i in indices],
+        )
+        by_clause = dict(zip(indices, _group_results_by_clause(tokens, flat)))
+        for ci, results in by_clause.items():
+            for result in results:
+                result["line_index"] = ci
+        return by_clause
 
-            with ThreadPoolExecutor(max_workers=2) as ex:
-                fut_A = ex.submit(_probe_single_side, ctx_A, coop_A_t)
-                fut_B = ex.submit(_probe_single_side, ctx_B, coop_B_t)
-                probe_A[sp] = fut_A.result()
-                probe_B[sp] = fut_B.result()
+    all_indices = list(range(n_c))
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        fut_A = ex.submit(_probe_side, ctx_A, coop_A_t, all_indices)
+        fut_B = ex.submit(_probe_side, ctx_B, coop_B_t, all_indices)
+        grp_A = fut_A.result()
+        grp_B = fut_B.result()
+    for sp, cl in spk_to_clauses.items():
+        probe_A[sp] = {ci: grp_A[ci] for ci in cl}
+        probe_B[sp] = {ci: grp_B[ci] for ci in cl}
 
     spk_stats: Dict[str, Dict[str, Any]] = {}
     for sp, cl in spk_to_clauses.items():
@@ -206,8 +205,6 @@ def run_multiperspective_pipeline(
             probe_o = probe_B if target_side == "A" else probe_A
             ctx_t = ctx_A if target_side == "A" else ctx_B
             coop_t_t = coop_A_t if target_side == "A" else coop_B_t
-            T_t, C_t = int(coop_t_t.shape[0]), int(coop_t_t.shape[1])
-            blank_id_t = int(ctx_t.get("blank", 0))
             sc_key_t = f"sc_{target_side}"
             sc_key_o = f"sc_{other_side}"
 
@@ -238,40 +235,8 @@ def run_multiperspective_pipeline(
                 if n_clear_t < 8 and n_clear_t < int(0.15 * len(sem_keep)):
                     continue
 
-                # 保护本侧已确认的另一位近麦角色，防止子集单人重探针误吞他人近麦语音
-                em_reprobe = coop_t_t
-                dom_others = {
-                    o_sp: spk_to_clauses[o_sp]
-                    for o_sp in spk_to_clauses
-                    if o_sp != spk
-                    and spk_stats[o_sp]["home"] == target_side
-                    and spk_stats[o_sp][sc_key_t] >= -3.00
-                    and spk_stats[o_sp][sc_key_t] >= spk_stats[o_sp][sc_key_o] + 0.50
-                }
-                if dom_others:
-                    fg_oth, _, _ = _build_fg_masks(dom_others, probe_t, T_t, C_t, min_score=-2.20, tok_dict=tok_dict)
-                    mask_f = fg_oth > 0.5
-                    if np.any(mask_f):
-                        em_reprobe = coop_t_t.clone()
-                        mask_t = torch.from_numpy(mask_f).to(em_reprobe.device)
-                        blank_col = em_reprobe[mask_t, blank_id_t].clone()
-                        em_reprobe[mask_t] = torch.clamp(em_reprobe[mask_t], max=-8.0)
-                        em_reprobe[mask_t, blank_id_t] = blank_col
-
-                new_sub = _align_subset_clauses(
-                    sub_indices=keep_cls,
-                    alignment_tokens=alignment_tokens,
-                    line_group=list(line_group),
-                    ono_clause_flags=list(ono_clause_flags),
-                    enable_silence_snap=enable_silence_snap,
-                    acoustic_ctx=ctx_t,
-                    custom_emission_2d=em_reprobe,
-                    enable_ono_skip=enable_ono_gate,
-                    enable_word_skip=enable_word_skip,
-                    word_skip_token_penalty=word_skip_token_penalty,
-                    clause_surfaces=clause_surfaces,
-                    clause_speakers=list(clause_speakers),
-                )
+                # 用同一解码器比较删句前后的结果，保留目标音轨上其他角色的台词。
+                new_sub = _probe_side(ctx_t, coop_t_t, [ci for ci in all_indices if ci not in excl_set])
                 # 按 excl_set 切分出的连续段逐段择优采纳：只替换真正受益的受挤偏区段，保留原本已精准的区段
                 keep_runs: List[List[int]] = []
                 cur_run: List[int] = []
@@ -561,7 +526,8 @@ def run_multiperspective_pipeline(
                         meta["fg"], meta["fgc"],
                         alignment_tokens, ono_clause_flags, clause_surfaces,
                         clause_tid_seqs, line_group, is_final_pass=True,
-                        exclude_clauses=excl_opp | excl_target,
+                        # 本侧重探针的排除项仍可在最终投影中接受目标轨声学核验。
+                        exclude_clauses=excl_opp,
                         borderline_out=bl_s,
                     )
                 else:

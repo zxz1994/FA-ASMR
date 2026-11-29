@@ -1904,6 +1904,7 @@ def repair_shared_synchrony(
             it["z1_A2B"] = z1_A2B.get(idx_i, -1.0)
             it["z1_B2A"] = z1_B2A.get(idx_i, -1.0)
 
+            # 两个方向都用投影定位搜索窗。两轨停顿可不同，高分匹配应采用目标轨的 token 边界。
             sc_A_at_B, proj_A_span, proj_A_toks = -7.5, None, None
             if it["cov_B2A"] is not None:
                 dt_b2a = float(it["cov_B2A"][0])
@@ -1915,10 +1916,7 @@ def repair_shared_synchrony(
                     )
                     if vr["matched"]:
                         sc_A_at_B = float(np.clip(vr["sc_bal"], -7.5, -0.3))
-                        if (
-                            abs(0.5 * (float(vr["start_sec"]) + float(vr["end_sec"])) - 0.5 * (p_st + p_en)) <= 0.40
-                            and float(vr["sc_bal"]) >= -3.40
-                        ):
+                        if float(vr["sc_bal"]) >= -3.40:
                             proj_A_span = (float(vr["start_sec"]), float(vr["end_sec"]))
                             proj_A_toks = [dict(r, line_index=ci) for r in vr["tokens"]]
 
@@ -1933,10 +1931,7 @@ def repair_shared_synchrony(
                     )
                     if vr["matched"]:
                         sc_B_at_A = float(np.clip(vr["sc_bal"], -7.5, -0.3))
-                        if (
-                            abs(0.5 * (float(vr["start_sec"]) + float(vr["end_sec"])) - 0.5 * (p_st + p_en)) <= 0.40
-                            and float(vr["sc_bal"]) >= -3.40
-                        ):
+                        if float(vr["sc_bal"]) >= -3.40:
                             proj_B_span = (float(vr["start_sec"]), float(vr["end_sec"]))
                             proj_B_toks = [dict(r, line_index=ci) for r in vr["tokens"]]
 

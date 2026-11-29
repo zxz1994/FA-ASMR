@@ -578,6 +578,88 @@ class TestProjectionStep1ViterbiAndStep4HMM(unittest.TestCase):
 
 
 class TestPerSpeakerDtUtteranceHMMAndSharedRepair(unittest.TestCase):
+    def test_tail_window_keeps_zmap_in_source_order_without_duplicate_votes(self):
+        import torch
+        from fa_asmr.aligners.multipersp_dt import compute_exact_local_zmap
+
+        rng = np.random.default_rng(31)
+        for last_active, tail_start in ((313, 138), (325, 150)):
+            with self.subTest(last_active=last_active):
+                active = np.zeros(550, dtype=np.float32)
+                active[50:last_active + 1] = 1.0
+                source = rng.standard_normal((len(active), 4)).astype(np.float32) * active[:, None]
+                target = np.pad(source, ((25, 25), (0, 0)))
+                starts, scores, width = compute_exact_local_zmap(
+                    source, active, [target], win_sec=4.0, step_sec=1.0, device=torch.device("cpu"),
+                )
+
+                regular = [s for s in range(0, len(active) - width + 1, 50)
+                           if active[s:s + width].sum() >= 25]
+                self.assertEqual(starts, sorted(set(regular + [tail_start])))
+                np.testing.assert_array_equal(scores.argmax(axis=1), np.array(starts) + 25)
+
+    def test_final_projection_rechecks_target_exclusions_but_keeps_source_exclusions(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        import torch
+
+        from fa_asmr.aligners import multipersp_pipeline as mp
+
+        tokens = [["a", "b"] for _ in range(10)]
+        emission = torch.full((1, 1500, 3), -1.0)
+        ctx = {
+            "tokenizer": SimpleNamespace(dictionary={"a": 1, "b": 2}),
+            "emission_L": emission,
+            "emission_R": emission,
+            "stereo_emission": emission,
+        }
+
+        def aligned(ci, score):
+            return [
+                {"token": t, "score": score, "line_index": ci,
+                 "original_start": 2 * ci + 1 + j * 0.5,
+                 "original_end": 2 * ci + 1 + (j + 1) * 0.5}
+                for j, t in enumerate(tokens[ci])
+            ]
+
+        def align_subset(*, sub_indices, **kwargs):
+            score = -2.0 if len(sub_indices) == len(tokens) else -1.0
+            return {ci: aligned(ci, score) for ci in sub_indices}
+
+        def project(clauses, *args, exclude_clauses, **kwargs):
+            return {
+                ci: [{"token": t, "skipped": True} for t in tokens[ci]]
+                if ci in exclude_clauses else aligned(ci, -1.0)
+                for ci in clauses
+            }, []
+
+        sync = {"A_st": 0.0, "A_en": 30.0, "B_st": 0.0, "B_en": 30.0, "dt_AB": 0.0}
+        role_sync = {"src_st": 0.0, "src_en": 30.0, "dt": 0.0, "z_coh": 5.0}
+        with (
+            patch.object(mp, "ensure_numba_warmed_up"),
+            patch.object(mp, "_align_subset_clauses", side_effect=align_subset),
+            patch.object(mp, "detect_clean_audio_segments", return_value=[sync]),
+            patch.object(mp, "_detect_unilateral_unsynced_clauses", side_effect=([0], [1])),
+            patch.object(mp, "segment_and_assign_home", return_value=(["B", "A"] + ["SHARED"] * 8, [])),
+            patch.object(mp, "solve_per_speaker_dt", return_value=[role_sync]),
+            patch.object(mp, "build_target_fft_cache", return_value=([], [], 0)),
+            patch.object(mp, "repair_shared_synchrony", return_value={}),
+            patch.object(mp, "project_away_speaker_utterance_hmm", side_effect=project) as projection,
+        ):
+            _, _, meta = mp.run_multiperspective_pipeline(
+                tokens, list(range(10)), [0] * 10, ["S"] * 10, ctx, dict(ctx),
+            )
+
+        exclusions = {
+            (call.args[0][0], call.kwargs["is_final_pass"]): call.kwargs["exclude_clauses"]
+            for call in projection.call_args_list
+        }
+        self.assertEqual(exclusions, {(0, False): {0, 1}, (1, False): {0, 1},
+                                      (0, True): {1}, (1, True): {0}})
+        self.assertFalse(meta["flat_A"][0].get("skipped", False))
+        self.assertFalse(meta["flat_B"][2].get("skipped", False))
+
     def test_filter_subsumed_target_segments_drops_interior_phantom_keeps_adjacent_splice(self):
         from fa_asmr.aligners.multipersp_dt import filter_subsumed_target_segments
 
@@ -826,6 +908,46 @@ class TestPerSpeakerDtUtteranceHMMAndSharedRepair(unittest.TestCase):
         self.assertTrue(all(r.get("skipped", False) for r in ref_A["S"][3]))
         self.assertFalse(ref_B["S"][3][0].get("skipped", False))
         self.assertAlmostEqual(ref_B["S"][3][0]["original_start"], 40.0, delta=0.2)
+
+    def test_shared_repair_uses_local_tokens_inside_a_stretched_projection(self):
+        from fa_asmr.aligners.multipersp_segments import repair_shared_synchrony
+
+        tokens = list("abcd")
+        dictionary = dict(zip(tokens, range(1, 5)))
+        ctx = {"tokenizer_dict": dictionary, "blank": 0}
+        emission = np.full((1000, 5), -7.0, dtype=np.float32)
+        emission[:, 0] = -0.2
+        for offset, token in enumerate(tokens):
+            start = 500 + 12 * offset
+            emission[start:start + 12, dictionary[token]] = -0.4
+        advantage = np.full_like(emission, 5.0)
+        segment = {"src_st": 0.0, "src_en": 20.0, "dt": 0.0, "dt_curve": []}
+
+        def timing(start, step, score):
+            return {"S": {0: [
+                {"token": token, "line_index": 0, "score": score,
+                 "original_start": start + i * step, "original_end": start + (i + 1) * step}
+                for i, token in enumerate(tokens)
+            ]}}
+
+        for target, peer in (("A", "B"), ("B", "A")):
+            with self.subTest(target=target):
+                # The peer spans 10..17 s. The target contains all four phones at 10..10.96 s.
+                tracks = {target: timing(7.0, 0.25, -5.0), peer: timing(10.0, 1.75, -1.0)}
+                repair_shared_synchrony(
+                    spk_to_clauses={"S": [0]}, spk_sides={"S": ["SHARED"]},
+                    refined_A=tracks["A"], refined_B=tracks["B"],
+                    per_spk_dt={("S", "A"): [segment], ("S", "B"): [segment]}, per_spk_fft={},
+                    ctx_A=ctx, ctx_B=ctx, ch_A=[emission], ch_B=[emission],
+                    adv_A=advantage, adv_B=advantage, alignment_tokens=[tokens],
+                    line_group=[0], ono_clause_flags=[0], clause_surfaces=["abcd"],
+                    clause_speakers=[("S",)], clause_tid_seqs={0: [1, 2, 3, 4]},
+                )
+                repaired = tracks[target]["S"][0]
+                self.assertEqual([item["token"] for item in repaired], tokens)
+                for i, item in enumerate(repaired):
+                    self.assertAlmostEqual(item["original_start"], 10.0 + i * 0.24, delta=0.24)
+                    self.assertAlmostEqual(item["original_end"], 10.0 + (i + 1) * 0.24, delta=0.24)
 
     def test_refine_home_segments_blocks_cross_run_backward_steal(self):
         """Regression test for 8302_t4_A 08:24 vs 08:51: when a speaker's HOME clauses

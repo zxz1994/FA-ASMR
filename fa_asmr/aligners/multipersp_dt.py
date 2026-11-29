@@ -212,7 +212,8 @@ def compute_exact_local_zmap(
             (not win_starts or abs(tail_s - win_starts[-1]) >= step_f // 2)
             and float(np.sum(active_h[tail_s : tail_s + win_f])) >= min_act_f
         ):
-            win_starts.append(tail_s)
+            # The window anchored to the last voiced frame can precede later grid windows.
+            win_starts = sorted(set(win_starts) | {tail_s})
     if not win_starts:
         return [], np.empty((0, 0), dtype=np.float32), win_f
 
