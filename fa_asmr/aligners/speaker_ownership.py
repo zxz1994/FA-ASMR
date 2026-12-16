@@ -125,9 +125,25 @@ def resolve_competition(results, speakers, tokens, ono, groups, evidence, decode
             return None
         return p["en"], n["st"]
 
-    def options(i, peer, window, repeated):
+    def _chain_bounds(i):
+        sp = speakers[i]
+        lo, hi = 0., None
+        for u, k in ordered:
+            if k == i or speakers[k] != sp:
+                continue
+            ek = info[k]["en"]
+            if k < i:
+                if ek > lo:
+                    lo = ek
+            elif k > i:
+                if hi is None or u < hi:
+                    hi = u
+        return lo, hi
+
+    def options(i, peer, window, repeated, solo_contest=False):
         sp = speakers[i][0]
         v = info[i]
+        pv = info[peer]
         pool = [rows[i]]
         if window:
             pool.append(decode(i, *window))
@@ -136,23 +152,53 @@ def resolve_competition(results, speakers, tokens, ono, groups, evidence, decode
             for lo, hi in ((max(0.,v["st"]-2.5), v["st"]-.06), (v["en"]+.06, v["en"]+2.5)):
                 if hi-lo >= .3:
                     pool.append(decode(i, lo, hi))
+        elif solo_contest and not window:
+            # 局部同耳单声源冲突：在严守本角色单链单调边界的前提下，于对方发言前后搜索非碰撞落点
+            # （同时覆盖短句逃逸与长句首尾误吸剥离）。
+            own_lo, own_hi = _chain_bounds(i)
+            radius = 12.0
+            min_win = max(0.30, min(0.80, 0.45 * v["dur"]))
+            # 1) 对方发言之前（含剥离尾部误吸）
+            b_lo = max(own_lo, min(v["st"] - 1.5, pv["st"] - radius))
+            b_hi = pv["st"] - 0.04
+            if own_hi is not None:
+                b_hi = min(b_hi, own_hi)
+            if b_hi - b_lo >= min_win:
+                cand_b = decode(i, b_lo, b_hi)
+                if cand_b:
+                    pool.append(cand_b)
+            # 2) 对方发言之后（含剥离句首误吸）
+            a_lo = max(own_lo, pv["en"] + 0.04)
+            a_hi = max(v["en"] + 1.5, pv["en"] + radius)
+            if own_hi is not None:
+                a_hi = min(a_hi, own_hi)
+            if a_hi - a_lo >= min_win:
+                cand_a = decode(i, a_lo, a_hi)
+                if cand_a:
+                    pool.append(cand_a)
+
         choices, kept = [], []
         # 只有双锚点夹定且原处为另一人长句内的数帧短峰，才采用互斥后得分。
         # 单音节常复用别人的辅音或元音，直接取原始峰值会抹掉这项竞争证据。
         fragment = (window is not None and len(tokens[i]) == 1 and v["dur"] <= .10
                     and v["score"] <= -2.5 and info[peer]["dur"] >= 1.
                     and info[peer]["score"] >= -2.)
+        max_dur = max(3.5, min(12.0, v["dur"] * 1.4 + 1.0)) if solo_contest else 3.0
+        max_shift = 15.0 if window else (12.0 if solo_contest else 3.0)
+        cov_floor = 0.70 if solo_contest else 0.99
+        ov_st, ov_en = max(v["st"], pv["st"]), min(v["en"], pv["en"])
+        has_ov_zone = (ov_en - ov_st) >= 0.35 and solo(ov_st, ov_en)
         for idx, row in enumerate(pool):
             r = _clause_summary(row)
             st, en = r["st"], r["en"]
-            if idx and (r["skipped"] or len(row) != len(rows[i]) or not .039 <= r["dur"] <= 3.
-                        or abs(v["st"]-st) > (15 if window else 3)
-                        or any(abs(st-x.start) < .10 for x in choices)):
+            if idx and (r["skipped"] or len(row) != len(rows[i]) or not .039 <= r["dur"] <= max_dur
+                        or abs(v["st"]-st) > max_shift
+                        or any(abs(st-x.start) < .10 and abs(en-x.end) < .10 for x in choices)):
                 continue
             inside = bool(window and window[0] <= st < en <= window[1])
             lr = evidence(i, row)
             sc = max(lr["mean_l"], lr["mean_r"])
-            if lr["coverage"] < .99 or lr["valid_phonemes"] < 2:
+            if lr["coverage"] < cov_floor or lr["valid_phonemes"] < 2:
                 if not idx:
                     return [], []
                 continue
@@ -173,6 +219,11 @@ def resolve_competition(results, speakers, tokens, ono, groups, evidence, decode
             voice = 0.
             if judge.ready and r["dur"] >= .35 and solo(st,en):
                 voice = judge.margin_for(st,en,sp) or 0.
+                # 若原解本身较长、仅首/尾局部撞进对方独白区，按冲突重叠区本身的声纹边际分暴露误吸证据
+                if idx == 0 and solo_contest and has_ov_zone:
+                    ov_v = judge.margin_for(ov_st, ov_en, sp)
+                    if ov_v is not None and ov_v < -0.10:
+                        voice = min(voice, ov_v)
             choices.append(Candidate(st,en,sc,lr["diff"],voice,local_ear((st+en)/2,ears[sp]),inside))
             kept.append(row)
         return choices, kept
@@ -184,11 +235,26 @@ def resolve_competition(results, speakers, tokens, ono, groups, evidence, decode
             continue
         wi, wj = bracket(i), bracket(j)
         repeated = tokens[i] == tokens[j] and len(tokens[i]) <= 6 and abs(i-j) <= 6
-        # 不同台词也可能争用同一批音素，复用各轮已解码位置作为候选。
-        if not (wi or wj or repeated or (history and shared_peaks(rows[i], rows[j]))):
+        ov_st, ov_en = max(info[i]["st"], info[j]["st"]), min(info[i]["en"], info[j]["en"])
+        is_solo_contest = False
+        if not (wi or wj or repeated) and (ov_en - ov_st) >= 0.12 and solo(ov_st, ov_en):
+            lri = evidence(i, rows[i])
+            lrj = evidence(j, rows[j])
+            if lri["diff"] * lrj["diff"] >= -0.25:
+                sc_i, sc_j = info[i]["score"], info[j]["score"]
+                if (
+                    judge.ready
+                    or abs(sc_i - sc_j) >= 1.2
+                    or min(sc_i, sc_j) < -2.3
+                    or local_ear((info[i]["st"] + info[i]["en"]) / 2, ears[speakers[i][0]]) != 0
+                    or local_ear((info[j]["st"] + info[j]["en"]) / 2, ears[speakers[j][0]]) != 0
+                ):
+                    is_solo_contest = True
+        # 不同台词也可能争用同一批音素，复用各轮已解码位置或局部单声源逃逸窗作为候选。
+        if not (wi or wj or repeated or is_solo_contest or (history and shared_peaks(rows[i], rows[j]))):
             continue
-        left, li = options(i,j,wi,repeated)
-        right, rj = options(j,i,wj,repeated)
+        left, li = options(i, j, wi, repeated, solo_contest=is_solo_contest)
+        right, rj = options(j, i, wj, repeated, solo_contest=is_solo_contest)
         if not left or not right or len(left)+len(right) == 2:
             continue
         tested += 1

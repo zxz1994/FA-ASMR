@@ -74,6 +74,47 @@ class JointTests(unittest.TestCase):
         for sign in (1, -1):
             self.assertEqual(local_ear(10, [(1, 2*sign), (14, sign)]), sign)
 
+    def test_non_identical_solo_head_overlap_trimmed_by_overlap_voiceprint(self):
+        """v2.8 Problem 2: non-identical same-ear solo collision where speaker B's long clause pulls its head
+        onto speaker A's solo utterance is cleanly trimmed via chain-bounded escape candidate + overlap-zone VP."""
+        # A[0]: 10.0-12.0s (solo A, vp=+0.48)
+        # B[1]: 10.4-16.5s (head overlaps A[0] on 10.4-12.0s where VP for B is -0.48, real B starts at 12.5s!)
+        rows = {
+            "a": {0: [dict(original_start=10.0, original_end=12.0, score=-1.4)]},
+            "b": {1: [dict(original_start=10.4, original_end=16.5, score=-1.3)]},
+        }
+        tags = [("a",), ("b",)]
+
+        def decode(ci, lo, hi):
+            if ci == 1 and lo >= 12.0 and hi >= 16.5:
+                return [dict(original_start=12.5, original_end=16.5, score=-1.0)]
+            return []
+
+        def evidence(ci, row):
+            sc = row[0]["score"]
+            return dict(mean_l=sc, mean_r=sc, diff=0.1 if ci == 0 else -0.1, coverage=0.85, valid_phonemes=4)
+
+        def margin(st, en, sp):
+            if sp == "a":
+                return 0.48 if en <= 12.1 else -0.35
+            # For B: full span 10.4-16.5 looks mildly positive (+0.35), but overlap zone 10.4-12.0 is -0.48!
+            if st >= 12.2:
+                return 0.50
+            if en <= 12.1:
+                return -0.48
+            return 0.35
+
+        judge = SimpleNamespace(ready=True, margin_for=margin)
+        stat = resolve_competition(
+            rows, tags, [["o", "n", "a"], ["o", "n", "i", "i", "s", "a", "n"]],
+            [0, 0], [0, 1], evidence, decode, lambda *_: True, judge,
+        )
+        self.assertEqual(stat["compared"], 1)
+        self.assertEqual(len(stat["changes"]), 1)
+        self.assertEqual(rows["a"][0][0]["original_start"], 10.0)
+        self.assertEqual(rows["b"][1][0]["original_start"], 12.5)
+        self.assertEqual(rows["b"][1][0]["original_end"], 16.5)
+
 
 def probe(t, score, skipped=False):
     return [dict(original_start=t, original_end=t+1, score=score, skipped=skipped)]
