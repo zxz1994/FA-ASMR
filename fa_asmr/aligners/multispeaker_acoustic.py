@@ -912,8 +912,12 @@ def _rescue_out_of_order_short_clauses(
     log: Callable[[str], None],
     clause_surfaces: Optional[Sequence[str]] = None,
     clause_speakers: Optional[Sequence[Any]] = None,
+    max_block_clauses: int = 3,
+    max_block_phones: int = 28,
+    max_anchor_window_sec: float = 35.0,
+    top_k: int = 3,
 ) -> int:
-    """对违背台本前后高置信他方锚点顺序的低分短句（如短回声/短接话），在未遮罩原始图上做有界窗口重对齐与严格验收。"""
+    """对违背台本前后高置信他方锚点顺序的短接话/短轮次块（1~3 句），在未遮罩原始图上做 Top-K 有界局部窗口重解与严格验收。"""
     active_spks = [s for s, ch in spk_chains.items() if ch]
     if len(active_spks) < 2:
         return 0
@@ -924,6 +928,7 @@ def _rescue_out_of_order_short_clauses(
     T_all = int(raw_np.shape[0])
     n_cls = int(raw_np.shape[1])
     valid_cls = [c for c in range(n_cls) if c != blank_id]
+    n_clauses = len(alignment_tokens)
 
     # 全局各 ci 的归属与摘要
     ci_info: Dict[int, Tuple[str, Dict[str, Any]]] = {}
@@ -933,56 +938,196 @@ def _rescue_out_of_order_short_clauses(
             if not inf["skipped"] and inf["n"] > 0:
                 ci_info[ci] = (sp, inf)
 
+    def _is_unison(ci_q: int) -> bool:
+        return bool(clause_speakers and ci_q < len(clause_speakers) and len(clause_speakers[ci_q]) >= 2)
+
+    def _is_ono(ci_q: int) -> bool:
+        return bool(ci_q < len(ono_clause_flags) and ono_clause_flags[ci_q])
+
+    def _other_high_spans(sp_self: str) -> List[Tuple[float, float]]:
+        spans: List[Tuple[float, float]] = []
+        for oci, (osp, oinf) in ci_info.items():
+            if osp == sp_self or _is_ono(oci) or _is_unison(oci):
+                continue
+            if oinf["score"] >= -2.10 and oinf["dur"] > 0.05:
+                spans.append((float(oinf["st"]), float(oinf["en"])))
+        return spans
+
+    def _block_overlap_ratio(
+        block_infs: Sequence[Dict[str, Any]],
+        other_spans: Sequence[Tuple[float, float]],
+    ) -> float:
+        tot_d = sum(max(0.0, float(x["dur"])) for x in block_infs)
+        if tot_d <= 1e-4 or not other_spans:
+            return 0.0
+        ov_d = 0.0
+        for x in block_infs:
+            xs, xe = float(x["st"]), float(x["en"])
+            best_ov = 0.0
+            for os_, oe_ in other_spans:
+                ov = min(xe, oe_) - max(xs, os_)
+                if ov > best_ov:
+                    best_ov = ov
+            ov_d += best_ov
+        return min(1.0, ov_d / tot_d)
+
+    def _eval_block(
+        sp_self: str,
+        block_cis: Sequence[int],
+        cl_map: Dict[int, List[Dict[str, Any]]],
+        other_spans: Sequence[Tuple[float, float]],
+    ) -> Optional[Dict[str, Any]]:
+        infs: List[Dict[str, Any]] = []
+        raw_weighted = 0.0
+        ph_total = 0
+        min_raw = 0.0
+        vp_weighted = 0.0
+        vp_ph = 0
+        for idx_b, c in enumerate(block_cis):
+            rows = cl_map.get(c)
+            if not rows:
+                return None
+            inf_c = _clause_summary(rows)
+            if inf_c["skipped"] or inf_c["n"] <= 0:
+                return None
+            n_ph = max(1, sum(len(t) for t in alignment_tokens[c]))
+            raw_c = _unmasked_clause_mean_score(rows, raw_np, tok_dict)
+            raw_weighted += raw_c * n_ph
+            ph_total += n_ph
+            min_raw = raw_c if idx_b == 0 else min(min_raw, raw_c)
+            if vp_judge.ready:
+                vp_c = vp_judge.margin_for(float(inf_c["st"]), float(inf_c["en"]), sp_self)
+                if vp_c is not None:
+                    vp_weighted += float(vp_c) * n_ph
+                    vp_ph += n_ph
+            infs.append(inf_c)
+        b_st = min(float(x["st"]) for x in infs)
+        b_en = max(float(x["en"]) for x in infs)
+        dur_sum = sum(max(0.0, float(x["dur"])) for x in infs)
+        return {
+            "infs": infs,
+            "st": b_st,
+            "en": b_en,
+            "raw": raw_weighted / float(max(1, ph_total)),
+            "min_raw": float(min_raw),
+            "vp": (vp_weighted / float(vp_ph)) if vp_ph > 0 else None,
+            "ov": _block_overlap_ratio(infs, other_spans),
+            "gap": max(0.0, (b_en - b_st) - dur_sum),
+        }
+
     repaired = 0
     for sp in active_spks:
         ch = spk_chains[sp]
-        for pos, ci in enumerate(ch):
-            if ci < len(ono_clause_flags) and ono_clause_flags[ci]:
-                continue
-            if clause_speakers and ci < len(clause_speakers) and len(clause_speakers[ci]) >= 2:
-                continue
-            inf = _clause_summary(per_spk_results[sp].get(ci, []))
-            if inf["skipped"] or inf["n"] <= 0:
-                continue
-            n_phones = sum(len(t) for t in alignment_tokens[ci])
-            if n_phones > 14:
+        pos_of_ci = {ci: p for p, ci in enumerate(ch)}
+        other_spans = _other_high_spans(sp)
+
+        # 按台本顺序切出属于 sp 的连续非拟声短轮次块（1..max_block_clauses 句）
+        idx_c = 0
+        while idx_c < len(ch):
+            ci0 = ch[idx_c]
+            if _is_ono(ci0) or _is_unison(ci0) or ci0 not in ci_info or ci_info[ci0][0] != sp:
+                idx_c += 1
                 continue
 
-            # 找台本中紧邻前一句与后一句（属于他方角色、高置信、顺序正常且间隔 <= 12s）
-            prev_anc = ci_info.get(ci - 1)
-            next_anc = ci_info.get(ci + 1)
+            block = [ci0]
+            end_pos = idx_c
+            scan_ci = ci0 + 1
+            while scan_ci < n_clauses and len(block) < max_block_clauses + 1:
+                if _is_ono(scan_ci) or scan_ci not in ci_info:
+                    # 允许轮次内夹杂拟声/已跳过句，但不跨入其他角色
+                    if clause_speakers and scan_ci < len(clause_speakers):
+                        spks_s = clause_speakers[scan_ci]
+                        if spks_s and (len(spks_s) != 1 or spks_s[0] != sp):
+                            break
+                    scan_ci += 1
+                    continue
+                if ci_info[scan_ci][0] == sp and not _is_unison(scan_ci):
+                    block.append(scan_ci)
+                    if scan_ci in pos_of_ci:
+                        end_pos = pos_of_ci[scan_ci]
+                    scan_ci += 1
+                else:
+                    break
+            idx_c = end_pos + 1
+
+            if len(block) > max_block_clauses:
+                continue
+            ph_list = [sum(len(t) for t in alignment_tokens[c]) for c in block]
+            tot_phones = sum(ph_list)
+            if len(block) == 1 and tot_phones > 14:
+                continue
+            if len(block) >= 2 and tot_phones > max_block_phones:
+                continue
+
+            # 找台本中紧邻该短轮次前后的他方高置信锚点（允许跳过中间 1~2 句拟声/已跳过句）
+            prev_anc = None
+            for k in range(block[0] - 1, max(-1, block[0] - 4), -1):
+                if _is_ono(k) or k not in ci_info:
+                    continue
+                sp_k, inf_k = ci_info[k]
+                if sp_k == sp:
+                    break
+                prev_anc = (sp_k, inf_k)
+                break
+            next_anc = None
+            for k in range(block[-1] + 1, min(n_clauses, block[-1] + 4)):
+                if _is_ono(k) or k not in ci_info:
+                    continue
+                sp_k, inf_k = ci_info[k]
+                if sp_k == sp:
+                    break
+                next_anc = (sp_k, inf_k)
+                break
             if prev_anc is None or next_anc is None:
                 continue
-            sp_prev, inf_prev = prev_anc
-            sp_next, inf_next = next_anc
-            if sp_prev == sp or sp_next == sp:
-                continue
+            _, inf_prev = prev_anc
+            _, inf_next = next_anc
             if inf_prev["score"] < -2.10 or inf_next["score"] < -2.10:
                 continue
-            if inf_prev["st"] >= inf_next["en"] or (inf_next["en"] - inf_prev["st"]) > 12.0:
+            anc_span = float(inf_next["en"]) - float(inf_prev["st"])
+            max_anc_lim = 12.0 if len(block) == 1 else float(max_anchor_window_sec)
+            if float(inf_prev["st"]) >= float(inf_next["en"]) or anc_span > max_anc_lim:
                 continue
 
-            # 仅当本句明显越出了台本紧邻前后锚点区间才视为候选
-            out_left = inf["en"] < inf_prev["st"] + 0.15
-            out_right = inf["st"] > inf_next["en"] - 0.15
+            old_ev = _eval_block(sp, block, per_spk_results[sp], other_spans)
+            if old_ev is None:
+                continue
+
+            # 仅当整块明显越出了台本紧邻前后他方锚点区间才视为候选
+            out_left = old_ev["en"] < float(inf_prev["st"]) + 0.15
+            out_right = old_ev["st"] > float(inf_next["en"]) - 0.15
             if not (out_left or out_right):
                 continue
 
-            old_raw = _unmasked_clause_mean_score(per_spk_results[sp][ci], raw_np, tok_dict)
-            old_vp = vp_judge.margin_for(inf["st"], inf["en"], sp) if vp_judge.ready else None
-            # 门禁：若原落点原始 CTC 极高且声纹不反对（可能是真乱序），绝不妄动
-            if old_raw >= -1.25 and (old_vp is None or old_vp >= -0.05):
+            # 门禁 1：若原落点原始 CTC 极高且声纹不反对、未撞他方（可能是真乱序录制），绝不妄动
+            if (
+                old_ev["raw"] >= -1.25
+                and old_ev["min_raw"] >= -2.50
+                and (old_ev["vp"] is None or old_ev["vp"] >= -0.05)
+                and old_ev["ov"] < 0.30
+            ):
+                continue
+            # 多句块附加门禁：当前落点必须存在明确异常信号（低分 / 块内撕裂 / 声纹反对 / 撞他方）
+            if len(block) >= 2 and not (
+                old_ev["raw"] < -1.80
+                or old_ev["min_raw"] < -3.00
+                or (old_ev["vp"] is not None and old_ev["vp"] < -0.05)
+                or old_ev["ov"] >= 0.30
+                or old_ev["gap"] > 5.0
+            ):
                 continue
 
             # 结合本角色单链前后邻句，构造安全搜索窗
+            pos_first = pos_of_ci[block[0]]
+            pos_last = pos_of_ci[block[-1]]
             own_lo = 0.0
-            for p in range(pos - 1, -1, -1):
+            for p in range(pos_first - 1, -1, -1):
                 pi = _clause_summary(per_spk_results[sp].get(ch[p], []))
                 if not pi["skipped"] and pi["n"] > 0:
                     own_lo = float(pi["en"])
                     break
             own_hi = float(T_all * FRAME_SEC)
-            for p in range(pos + 1, len(ch)):
+            for p in range(pos_last + 1, len(ch)):
                 ni = _clause_summary(per_spk_results[sp].get(ch[p], []))
                 if not ni["skipped"] and ni["n"] > 0:
                     own_hi = float(ni["st"])
@@ -998,6 +1143,7 @@ def _rescue_out_of_order_short_clauses(
             if f_hi <= f_lo + 4:
                 continue
 
+            # Top-K 局部窗口重解：逐轮遮罩已检出区间，最多考察 K 个不重叠落点，综合 CTC + 声纹 + 避碰择优
             em_win = base_emission_2d.clone()
             if f_lo > 0:
                 em_win[:f_lo, valid_cls] = -15.0
@@ -1006,45 +1152,74 @@ def _rescue_out_of_order_short_clauses(
                 em_win[f_hi:, valid_cls] = -15.0
                 em_win[f_hi:, blank_id] = 0.0
 
-            realigned = _align_subset_clauses(
-                sub_indices=[ci],
-                alignment_tokens=alignment_tokens,
-                line_group=line_group,
-                ono_clause_flags=ono_clause_flags,
-                enable_silence_snap=True,
-                acoustic_ctx=acoustic_ctx,
-                custom_emission_2d=em_win,
-                enable_inter_line_filler=True,
-                enable_ono_skip=False,
-                enable_word_skip=False,
-                clause_surfaces=clause_surfaces,
-                clause_speakers=clause_speakers,
-                log_callback=None,
+            best_cand = None
+            n_passes = max(1, int(top_k))
+            for _k in range(n_passes):
+                realigned = _align_subset_clauses(
+                    sub_indices=block,
+                    alignment_tokens=alignment_tokens,
+                    line_group=line_group,
+                    ono_clause_flags=ono_clause_flags,
+                    enable_silence_snap=True,
+                    acoustic_ctx=acoustic_ctx,
+                    custom_emission_2d=em_win,
+                    enable_inter_line_filler=True,
+                    enable_ono_skip=False,
+                    enable_word_skip=False,
+                    clause_surfaces=clause_surfaces,
+                    clause_speakers=clause_speakers,
+                    log_callback=None,
+                )
+                ev = _eval_block(sp, block, realigned, other_spans)
+                if ev is None:
+                    break
+                dur_ok = all(
+                    float(inf_c["dur"]) <= max(3.0 if len(block) == 1 else 3.5, (0.45 if len(block) == 1 else 0.55) * max(1, ph_c))
+                    for inf_c, ph_c in zip(ev["infs"], ph_list)
+                )
+                gap_ok = (len(block) == 1) or (ev["gap"] <= 6.0)
+                if dur_ok and gap_ok:
+                    vp_term = (1.5 * float(ev["vp"])) if (vp_judge.ready and ev["vp"] is not None) else 0.0
+                    rank_sc = float(ev["raw"]) + vp_term - 2.0 * float(ev["ov"])
+                    if best_cand is None or rank_sc > best_cand[0]:
+                        best_cand = (rank_sc, ev, realigned)
+
+                # 遮罩本轮候选区间，以便下一轮发掘窗内其他非重叠落点
+                m0 = max(f_lo, int(np.floor(ev["st"] / FRAME_SEC)) - 2)
+                m1 = min(f_hi, int(np.ceil(ev["en"] / FRAME_SEC)) + 2)
+                if m1 <= m0:
+                    break
+                em_win[m0:m1, valid_cls] = -15.0
+                em_win[m0:m1, blank_id] = 0.0
+
+            if best_cand is None:
+                continue
+            _, new_ev, best_map = best_cand
+            old_raw, new_raw = float(old_ev["raw"]), float(new_ev["raw"])
+            old_vp, new_vp = old_ev["vp"], new_ev["vp"]
+            min_raw_floor = -3.80 if len(block) >= 2 else -2.40
+
+            ctc_win = (
+                new_raw >= -2.35
+                and new_ev["min_raw"] >= min_raw_floor
+                and new_raw >= old_raw + 0.30
+                and (not vp_judge.ready or new_vp is None or old_vp is None or new_vp >= old_vp - 0.12)
             )
-            new_cl = realigned.get(ci)
-            if not new_cl:
-                continue
-            new_inf = _clause_summary(new_cl)
-            if new_inf["skipped"] or new_inf["n"] <= 0 or new_inf["dur"] > max(3.0, 0.45 * n_phones):
-                continue
-
-            new_raw = _unmasked_clause_mean_score(new_cl, raw_np, tok_dict)
-            new_vp = vp_judge.margin_for(new_inf["st"], new_inf["en"], sp) if vp_judge.ready else None
-
-            ctc_win = (new_raw >= -2.35 and new_raw >= old_raw + 0.30)
             vp_win = (
                 vp_judge.ready
                 and new_vp is not None
                 and old_vp is not None
                 and new_raw >= -2.40
+                and new_ev["min_raw"] >= min_raw_floor
                 and new_raw >= old_raw - 0.25
                 and new_vp >= 0.08
                 and (new_vp - old_vp) >= 0.15
             )
             if ctc_win or vp_win:
-                per_spk_results[sp][ci] = new_cl
-                ci_info[ci] = (sp, new_inf)
-                repaired += 1
+                for c in block:
+                    per_spk_results[sp][c] = best_map[c]
+                    ci_info[c] = (sp, _clause_summary(best_map[c]))
+                repaired += len(block)
     if repaired:
         log(f"  🎯 [越序短句局部修复] 共校正 {repaired} 句错位短接话")
     return repaired

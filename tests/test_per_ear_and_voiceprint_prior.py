@@ -143,6 +143,133 @@ class TestPerEarAndVoiceprintPrior(unittest.TestCase):
         # Blank never modified by vp penalty alone
         self.assertAlmostEqual(float(coop_out[400, 0]), -3.0, places=3)
 
+    def test_item3_topk_rescues_multi_clause_jumped_turn_and_avoids_decoy_overlap(self):
+        """Item 3: multi-clause jumped short turn block is rescued back into its anchored window,
+        and Top-K skips a colliding decoy candidate to pick the clean unaligned landing."""
+        import torch
+        from fa_asmr.aligners.multispeaker_acoustic import _rescue_out_of_order_short_clauses
+
+        class _FakeTok:
+            dictionary = {"-": 0, "a": 1, "i": 2, "u": 3, "e": 4, "o": 5, "h": 6, "p": 7, "t": 8}
+
+            def __call__(self, batch):
+                return [[self.dictionary[c] for c in seq if c in self.dictionary] for seq in batch]
+
+        class _FakeVP:
+            ready = True
+
+            def margin_for(self, st, en, spk):
+                # True speaker A speaks cleanly around 6.0-8.0s; decoy at 2.0-3.5s is speaker B (-0.30);
+                # jumped position at 28.0-30.0s is unscripted (-0.15)
+                mid = 0.5 * (st + en)
+                if spk == "A":
+                    if 5.5 <= mid <= 8.5:
+                        return 0.35
+                    if 1.5 <= mid <= 4.0:
+                        return -0.30
+                    return -0.15
+                return 0.0
+
+        # T = 1800 frames (36.0s at 0.02s/frame)
+        T, C = 1800, 9
+        em = np.full((T, C), -8.0, dtype=np.float32)
+        em[:, 0] = -0.3
+
+        def _paint(seq, f_start, score=-0.4):
+            for idx, cid in enumerate(seq):
+                em[f_start + idx * 4 : f_start + idx * 4 + 3, cid] = score
+
+        # Clause 0 (B): 1.0-4.0s (frames 50..200) -> also holds a slightly louder decoy of [h,a,i] + [p,o,t,o]
+        _paint([6, 1, 2], 100, score=-0.35)
+        _paint([7, 5, 8, 5], 125, score=-0.35)
+        # True Clause 1+2 (A): 6.0-7.6s (frames 300..380) -> clean non-overlapping spot!
+        _paint([6, 1, 2], 300, score=-0.65)
+        _paint([7, 5, 8, 5], 330, score=-0.65)
+        # Clause 3 (B): 18.0-20.0s (frames 900..1000) -> 19s anchor window (> old 12s limit!)
+        # Jumped bad landing at 28.0-30.0s (frames 1400..1500): weak match (-4.5)
+        _paint([6, 1, 2], 1400, score=-3.8)
+        _paint([7, 5, 8, 5], 1460, score=-5.2)
+
+        em_t = torch.from_numpy(em)
+        acoustic_ctx = {
+            "tokenizer": _FakeTok(),
+            "blank": 0,
+            "ignored_classes": (),
+            "stereo_emission": em_t.unsqueeze(0),
+            "emission_L": em_t.unsqueeze(0),
+            "emission_R": em_t.unsqueeze(0),
+            "speech_frame_mask": np.ones(T, dtype=np.uint8),
+            "head_silence_end": np.zeros(T, dtype=np.int32),
+            "mono_rms": np.full(T, -20.0, dtype=np.float32),
+            "mono_floor": -60.0,
+        }
+
+        def _mk_rows(li, toks, st, en, sc):
+            return [{"line_index": li, "token": t, "original_start": st, "original_end": en, "score": sc} for t in toks]
+
+        alignment_tokens = [["a", "i"], ["h", "a", "i"], ["p", "o", "t", "o"], ["e", "o"]]
+        line_group = [0, 1, 1, 2]
+        ono_flags = [0, 0, 0, 0]
+        clause_speakers = [("B",), ("A",), ("A",), ("B",)]
+        spk_chains = {"A": [1, 2], "B": [0, 3]}
+        per_spk_results = {
+            "B": {
+                0: _mk_rows(0, ["a", "i"], 1.0, 4.0, -0.8),
+                3: _mk_rows(3, ["e", "o"], 18.0, 20.0, -0.8),
+            },
+            "A": {
+                1: _mk_rows(1, ["h", "a", "i"], 28.0, 28.4, -3.8),
+                2: _mk_rows(2, ["p", "o", "t", "o"], 29.2, 29.8, -5.2),
+            },
+        }
+
+        repaired = _rescue_out_of_order_short_clauses(
+            spk_chains=spk_chains,
+            per_spk_results=per_spk_results,
+            alignment_tokens=alignment_tokens,
+            line_group=line_group,
+            ono_clause_flags=ono_flags,
+            acoustic_ctx=acoustic_ctx,
+            base_emission_2d=em_t,
+            vp_judge=_FakeVP(),
+            log=lambda m: None,
+            clause_speakers=clause_speakers,
+            top_k=3,
+        )
+        self.assertEqual(repaired, 2)
+        st1 = min(r["original_start"] for r in per_spk_results["A"][1])
+        en2 = max(r["original_end"] for r in per_spk_results["A"][2])
+        # Must pick Candidate 2 (~6.0-7.0s), NOT the colliding decoy at 2.0-3.0s!
+        self.assertGreaterEqual(st1, 5.5)
+        self.assertLessEqual(en2, 8.0)
+
+        # Real out-of-order protection: if A's jumped position already has very high score (-0.5) & non-opposing VP,
+        # it must NOT be moved!
+        _paint([6, 1, 2], 1400, score=-0.4)
+        _paint([7, 5, 8, 5], 1430, score=-0.4)
+        per_spk_results["A"] = {
+            1: _mk_rows(1, ["h", "a", "i"], 28.0, 28.24, -0.4),
+            2: _mk_rows(2, ["p", "o", "t", "o"], 28.6, 28.92, -0.4),
+        }
+
+        class _NeutralVP:
+            ready = False
+
+        repaired2 = _rescue_out_of_order_short_clauses(
+            spk_chains=spk_chains,
+            per_spk_results=per_spk_results,
+            alignment_tokens=alignment_tokens,
+            line_group=line_group,
+            ono_clause_flags=ono_flags,
+            acoustic_ctx=acoustic_ctx,
+            base_emission_2d=torch.from_numpy(em),
+            vp_judge=_NeutralVP(),
+            log=lambda m: None,
+            clause_speakers=clause_speakers,
+            top_k=3,
+        )
+        self.assertEqual(repaired2, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
