@@ -236,12 +236,12 @@ if _HAS_NUMBA:
     def _build_unified_viterbi_kernel(use_parallel: bool):
         """生成统一 Viterbi 内核（单人用 parallel=True，多人/双视角并发用 nogil=True）。
 
-        注意：两个闭包共享同一源码行号，若同时启用 cache=True 会落盘到同一个 .nbi/.nbc
-        缓存文件并在混跑 Mode 1 + Mode 2 时触发 ABI 碰撞（0xC0000005）。因此仅对
-        parallel=True 启用磁盘缓存，nogil=True 在进程内实时编译（~0.8s），彻底杜绝碰撞。
+        注意：工厂闭包内联定义的 @njit(parallel=True) 在 Numba/Python 3.12 下开启
+        cache=True 会触发 numba.core.serialize._numba_unpickle 损坏（且与 nogil 闭包
+        同号冲突）。统一使用 cache=False 进程内即时编译（约 1~1.5s），彻底杜绝缓存崩溃。
         """
         njit_kwargs = (
-            dict(cache=True, fastmath=True, parallel=True)
+            dict(cache=False, fastmath=True, parallel=True)
             if use_parallel
             else dict(cache=False, fastmath=True, nogil=True)
         )
@@ -397,42 +397,39 @@ if _HAS_NUMBA:
             sep_pen_f32 = np.float32(blank_sep_penalty)
 
             for t in range(1, frames):
-                max_state = states if (has_skip or has_alt) else min(states, 2 * t + 2)
+                max_main = states_main if (has_skip or has_alt) else min(states_main, 2 * t + 2)
                 is_speech = (speech_frame_mask[t] != 0) if has_speech_mask else True
                 em_row = emission[t]
+                # 显式把循环不变量 arr[t] 提前到 prange 外并加守卫：
+                # Numba parallel=True (parfor) 会把 prange 内的 arr[t] 无视 if has_* 提前提升，
+                # 传入空数组 np.empty(0) 时在长音频 (T>30000) 会越界触发 0xC0000005 段错误。
+                n_pure_pen_t = n_pure_entry_penalty[t] if has_n_pure_penalty else np.float32(0.0)
+                head_sil_end_t = head_token_silence_end[t] if has_head_token_silence_penalty else np.int32(0)
+                filler_logp_t = filler_frame_logp[t] if has_filler_blank else neg_inf
 
-                for s in prange(max_state):
+                # Loop 1: 主链状态 (0 .. max_main - 1)，纯寄存器索引 + 并行 prange，杜绝 parfor 对 alt 下标越界
+                for s in prange(max_main):
                     si = np.int64(s)
-                    is_main = si < states_main
-                    if is_main:
-                        is_nonblank = (si & 1) != 0
-                        tok_i = (si >> 1) if is_nonblank else np.int64(-1)
-                        ent_pen = np.float32(0.0)
-                        ps = si - 1
-                        ps2 = (si - 2) if (si > 1 and is_nonblank and labels[si] != labels[si - 2]) else np.int64(-1)
-                    else:
-                        ak = si - states_main
-                        is_nonblank = alt_is_nonblank[ak] != 0
-                        tok_i = np.int64(alt_tok_ref[ak])
-                        ent_pen = alt_entry_pen[ak]
-                        ps = np.int64(alt_prev1[ak])
-                        ps2 = np.int64(alt_prev2[ak])
+                    is_nonblank = (si & 1) != 0
                     is_blank = not is_nonblank
+                    tok_i = (si >> 1) if is_nonblank else np.int64(-1)
+                    ps = si - 1
+                    ps2 = (si - 2) if (si > 1 and is_nonblank and labels[si] != labels[si - 2]) else np.int64(-1)
 
                     # --- Move 0: 自循环 (s -> s) ---
-                    best_val = prev_dp[s]
+                    best_val = prev_dp[si]
                     best_move = 0
-                    best_clause_gap = prev_clause_gap[s]
-                    best_head_guard_end = prev_clause_gap[s]
-                    best_d = prev_dur[s] + 1
-                    best_sep = (prev_sep[s] if is_main else 0) if has_blank_sep else 0
+                    best_clause_gap = prev_clause_gap[si]
+                    best_head_guard_end = prev_clause_gap[si]
+                    best_d = prev_dur[si] + 1
+                    best_sep = prev_sep[si] if has_blank_sep else 0
 
                     # --- Move 1: 从上一状态进入 ---
                     if ps >= 0:
-                        val1 = prev_dp[ps] - ent_pen
-                        if has_n_pure_penalty and is_nonblank and is_main and n_pure_token_mask[tok_i]:
-                            val1 -= n_pure_entry_penalty[t]
-                        if has_blank_sep and is_nonblank and ps < states_main:
+                        val1 = prev_dp[ps]
+                        if has_n_pure_penalty and is_nonblank and n_pure_token_mask[tok_i]:
+                            val1 -= n_pure_pen_t
+                        if has_blank_sep and is_nonblank:
                             req_sep = state_min_sep[ps]
                             if req_sep > 0:
                                 got_sep = prev_sep[ps]
@@ -442,17 +439,13 @@ if _HAS_NUMBA:
                         m1_head_guard_end = prev_clause_gap[ps]
                         if has_head_token_silence_penalty:
                             if is_blank:
-                                if is_main:
-                                    next_token = s >> 1
-                                    if (next_token < token_count
-                                            and head_token_silence_penalty[next_token] > np.float32(0.0)):
-                                        m1_head_guard_end = head_token_silence_end[t]
-                                    else:
-                                        m1_head_guard_end = 0
+                                next_token = si >> 1
+                                if (next_token < token_count
+                                        and head_token_silence_penalty[next_token] > np.float32(0.0)):
+                                    m1_head_guard_end = head_sil_end_t
                                 else:
                                     m1_head_guard_end = 0
-                            elif (tok_i < 0
-                                  or head_token_silence_penalty[tok_i] <= np.float32(0.0)
+                            elif (head_token_silence_penalty[tok_i] <= np.float32(0.0)
                                   or m1_head_guard_end <= t):
                                 m1_head_guard_end = 0
 
@@ -466,19 +459,18 @@ if _HAS_NUMBA:
 
                     # --- Move 2: 跳过中间 Blank 进入 ---
                     if ps2 >= 0:
-                        val2 = prev_dp[ps2] - ent_pen
-                        if has_n_pure_penalty and is_nonblank and is_main and n_pure_token_mask[tok_i]:
-                            val2 -= n_pure_entry_penalty[t]
-                        if has_blank_sep and is_main:
-                            req_sep2 = state_min_sep[s - 1]
+                        val2 = prev_dp[ps2]
+                        if has_n_pure_penalty and is_nonblank and n_pure_token_mask[tok_i]:
+                            val2 -= n_pure_pen_t
+                        if has_blank_sep:
+                            req_sep2 = state_min_sep[si - 1]
                             if req_sep2 > 0:
                                 val2 -= np.float32(req_sep2) * sep_pen_f32
                         m2_clause_gap = prev_clause_gap[ps2]
                         m2_head_guard_end = 0
                         if (has_head_token_silence_penalty
-                                and tok_i >= 0
                                 and head_token_silence_penalty[tok_i] > np.float32(0.0)):
-                            m2_head_guard_end = head_token_silence_end[t]
+                            m2_head_guard_end = head_sil_end_t
 
                         if val2 > best_val:
                             best_val = val2
@@ -489,35 +481,35 @@ if _HAS_NUMBA:
                             best_sep = 0
 
                     # --- Move 3: 易错拟声/未录子句整句跳过弧 ---
-                    if has_skip and is_blank and is_main:
-                        ps3 = skip_prev_state[s]
+                    if has_skip and is_blank:
+                        ps3 = skip_prev_state[si]
                         if ps3 >= 0:
-                            val3 = prev_dp[ps3] - skip_penalty[s]
+                            val3 = prev_dp[ps3] - skip_penalty[si]
                             if val3 > best_val:
                                 best_val = val3
                                 best_move = 3
                                 best_d = prev_dur[ps3] + 1
                                 best_clause_gap = prev_clause_gap[ps3]
                                 best_head_guard_end = prev_clause_gap[ps3]
-                                best_sep = state_min_sep[s] if has_blank_sep else 0
+                                best_sep = state_min_sep[si] if has_blank_sep else 0
 
                     # --- Move 4 / 5: 多音字备选读音分支汇合 (支持最多 2 条并行备选) ---
-                    if has_alt and is_main:
-                        pm1 = alt_merge_prev1[s]
+                    if has_alt:
+                        pm1 = alt_merge_prev1[si]
                         if pm1 >= 0:
                             val4 = prev_dp[pm1]
                             if has_n_pure_penalty and is_nonblank and n_pure_token_mask[tok_i]:
-                                val4 -= n_pure_entry_penalty[t]
+                                val4 -= n_pure_pen_t
                             m4_clause_gap = prev_clause_gap[pm1]
                             m4_head_guard_end = 0
                             if has_head_token_silence_penalty:
                                 if is_blank:
-                                    next_token = s >> 1
+                                    next_token = si >> 1
                                     if (next_token < token_count
                                             and head_token_silence_penalty[next_token] > np.float32(0.0)):
-                                        m4_head_guard_end = head_token_silence_end[t]
-                                elif tok_i >= 0 and head_token_silence_penalty[tok_i] > np.float32(0.0):
-                                    m4_head_guard_end = head_token_silence_end[t]
+                                        m4_head_guard_end = head_sil_end_t
+                                elif head_token_silence_penalty[tok_i] > np.float32(0.0):
+                                    m4_head_guard_end = head_sil_end_t
                             if val4 > best_val:
                                 best_val = val4
                                 best_move = 4
@@ -526,21 +518,21 @@ if _HAS_NUMBA:
                                 best_head_guard_end = m4_head_guard_end
                                 best_sep = 0
 
-                        pm2 = alt_merge_prev2[s]
+                        pm2 = alt_merge_prev2[si]
                         if pm2 >= 0:
                             val5 = prev_dp[pm2]
                             if has_n_pure_penalty and is_nonblank and n_pure_token_mask[tok_i]:
-                                val5 -= n_pure_entry_penalty[t]
+                                val5 -= n_pure_pen_t
                             m5_clause_gap = prev_clause_gap[pm2]
                             m5_head_guard_end = 0
                             if has_head_token_silence_penalty:
                                 if is_blank:
-                                    next_token = s >> 1
+                                    next_token = si >> 1
                                     if (next_token < token_count
                                             and head_token_silence_penalty[next_token] > np.float32(0.0)):
-                                        m5_head_guard_end = head_token_silence_end[t]
-                                elif tok_i >= 0 and head_token_silence_penalty[tok_i] > np.float32(0.0):
-                                    m5_head_guard_end = head_token_silence_end[t]
+                                        m5_head_guard_end = head_sil_end_t
+                                elif head_token_silence_penalty[tok_i] > np.float32(0.0):
+                                    m5_head_guard_end = head_sil_end_t
                             if val5 > best_val:
                                 best_val = val5
                                 best_move = 5
@@ -550,58 +542,124 @@ if _HAS_NUMBA:
                                 best_sep = 0
 
                     # 更新当前帧在 blank 态累积的「有效声学分隔帧数」
-                    if has_blank_sep and is_main:
+                    if has_blank_sep:
                         if is_blank:
-                            req_here = state_min_sep[s]
+                            req_here = state_min_sep[si]
                             if req_here > 0:
-                                pid = state_sep_pid[s]
+                                pid = state_sep_pid[si]
                                 is_unbroken = False
                                 if has_sep_pid and pid >= 0:
                                     is_unbroken = (phone_continuing_mask[t, pid] != 0)
                                 if not is_unbroken and best_sep < req_here:
                                     best_sep += 1
-                            curr_sep[s] = best_sep
+                            curr_sep[si] = best_sep
                         else:
-                            curr_sep[s] = 0
+                            curr_sep[si] = 0
 
                     sub_c = np.float32(0.0)
-                    if is_blank and is_main and state_sub_cost[s] > 0.0:
+                    if is_blank and state_sub_cost[si] > 0.0:
                         if best_d > subclause_blank_free_frames:
-                            sub_c = state_sub_cost[s]
+                            sub_c = state_sub_cost[si]
 
-                    c = (state_cost[s] if is_speech else np.float32(0.0)) + (
+                    c = (state_cost[si] if is_speech else np.float32(0.0)) + (
                         sub_c if (is_speech or not has_filler_blank) else np.float32(0.0)
                     )
                     position_c = np.float32(0.0)
                     if (has_head_token_silence_penalty and is_nonblank
-                            and tok_i >= 0
                             and best_head_guard_end > t):
                         position_c += head_token_silence_penalty[tok_i]
 
-                    frame_value = em_row[labels[s]]
-                    if has_filler_blank and is_blank and is_main and state_is_filler[s] != 0:
-                        f_val = filler_frame_logp[t]
-                        if f_val > frame_value:
-                            frame_value = f_val
-                    if has_ono_scale and is_nonblank and is_main and ono_token_mask[tok_i]:
+                    frame_value = em_row[labels[si]]
+                    if has_filler_blank and is_blank and state_is_filler[si] != 0:
+                        if filler_logp_t > frame_value:
+                            frame_value = filler_logp_t
+                    if has_ono_scale and is_nonblank and ono_token_mask[tok_i]:
                         frame_value = frame_value * np.float32(ono_score_scale)
 
-                    curr_dp[s] = best_val + frame_value - c - position_c
-                    curr_dur[s] = best_d
+                    curr_dp[si] = best_val + frame_value - c - position_c
+                    curr_dur[si] = best_d
                     if has_head_token_silence_penalty:
-                        curr_clause_gap[s] = best_head_guard_end
+                        curr_clause_gap[si] = best_head_guard_end
                     else:
-                        curr_clause_gap[s] = best_clause_gap
+                        curr_clause_gap[si] = best_clause_gap
 
                     if best_move > 0:
-                        back[t >> 1, s] |= np.uint8(best_move << ((t & 1) << 2))
+                        back[t >> 1, si] |= np.uint8(best_move << ((t & 1) << 2))
 
-                if max_state < states:
-                    curr_dp[max_state:states] = neg_inf
-                    curr_dur[max_state:states] = 0
-                    curr_clause_gap[max_state:states] = 0
-                    if has_blank_sep and max_state < states_main:
-                        curr_sep[max_state:states_main] = 0
+                if max_main < states_main:
+                    curr_dp[max_main:states_main] = neg_inf
+                    curr_dur[max_main:states_main] = 0
+                    curr_clause_gap[max_main:states_main] = 0
+                    if has_blank_sep:
+                        curr_sep[max_main:states_main] = 0
+
+                # Loop 2: 多音字备选分支状态 (states_main .. states - 1)，仅占 <5% 状态，独立循环零风险
+                if has_alt:
+                    for ak in range(n_alt):
+                        sa = states_main + ak
+                        is_nb_a = alt_is_nonblank[ak] != 0
+                        tok_a = np.int64(alt_tok_ref[ak])
+                        ent_a = alt_entry_pen[ak]
+                        ps_a = np.int64(alt_prev1[ak])
+                        ps2_a = np.int64(alt_prev2[ak])
+
+                        b_val = prev_dp[sa]
+                        b_move = 0
+                        b_gap = prev_clause_gap[sa]
+                        b_hguard = prev_clause_gap[sa]
+                        b_d = prev_dur[sa] + 1
+
+                        if ps_a >= 0:
+                            v1 = prev_dp[ps_a] - ent_a
+                            if has_blank_sep and is_nb_a and ps_a < states_main:
+                                req_s = state_min_sep[ps_a]
+                                if req_s > 0:
+                                    got_s = prev_sep[ps_a]
+                                    if got_s < req_s:
+                                        v1 -= np.float32(req_s - got_s) * sep_pen_f32
+                            g1 = prev_clause_gap[ps_a]
+                            hg1 = prev_clause_gap[ps_a]
+                            if has_head_token_silence_penalty:
+                                if (not is_nb_a
+                                        or tok_a < 0
+                                        or head_token_silence_penalty[tok_a] <= np.float32(0.0)
+                                        or hg1 <= t):
+                                    hg1 = 0
+                            if v1 > b_val:
+                                b_val = v1
+                                b_move = 1
+                                b_d = 1
+                                b_gap = g1
+                                b_hguard = hg1
+
+                        if ps2_a >= 0:
+                            v2 = prev_dp[ps2_a] - ent_a
+                            g2 = prev_clause_gap[ps2_a]
+                            hg2 = 0
+                            if (has_head_token_silence_penalty
+                                    and is_nb_a
+                                    and tok_a >= 0
+                                    and head_token_silence_penalty[tok_a] > np.float32(0.0)):
+                                hg2 = head_sil_end_t
+                            if v2 > b_val:
+                                b_val = v2
+                                b_move = 2
+                                b_d = 1
+                                b_gap = g2
+                                b_hguard = hg2
+
+                        ca = state_cost[sa] if is_speech else np.float32(0.0)
+                        pos_ca = np.float32(0.0)
+                        if (has_head_token_silence_penalty and is_nb_a
+                                and tok_a >= 0
+                                and b_hguard > t):
+                            pos_ca += head_token_silence_penalty[tok_a]
+
+                        curr_dp[sa] = b_val + em_row[labels[sa]] - ca - pos_ca
+                        curr_dur[sa] = b_d
+                        curr_clause_gap[sa] = b_hguard if has_head_token_silence_penalty else b_gap
+                        if b_move > 0:
+                            back[t >> 1, sa] |= np.uint8(b_move << ((t & 1) << 2))
 
                 prev_dp, curr_dp = curr_dp, prev_dp
                 prev_dur, curr_dur = curr_dur, prev_dur

@@ -397,7 +397,7 @@ def _finalize_post_rl(
             syntax_tagger=syntax_tagger,
         )
     else:
-        if enable_multi_order and enable_ono_gate:
+        if (enable_multi_order and enable_ono_gate) or any(r.get("skipped") for r in align_res):
             from fa_asmr.aligners.multispeaker import apply_skipped_ono_marks
             apply_skipped_ono_marks(rl, align_res, token_to_index_map)
 
@@ -863,6 +863,7 @@ def run_pipeline(
                 ono_clause_flags=ono_clause_flags,
                 log_callback=log,
                 diagnostics_out=_align_diag,
+                clause_surfaces=clause_surfaces,
                 clause_alt_prons=clause_alt_prons,
             )
 

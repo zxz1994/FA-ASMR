@@ -244,6 +244,22 @@ class TestPolyphoneBranches(unittest.TestCase):
         self.assertEqual(spans_k[7].end, 20)
         self.assertEqual(spans_k[8].start, 20)
 
+    def test_parallel_kernel_safe_with_empty_optional_arrays(self):
+        """回归保护：parallel=True 内核在传入默认空可选数组（head_silence/n_pure/filler）时绝不越界崩溃，且与 nogil 结果一致。"""
+        from fa_asmr.aligners.align_trellis import _viterbi_unified_parallel, _viterbi_unified_nogil
+        T, L, C = 1200, 120, 16
+        em = np.full((T, C), -3.0, dtype=np.float32)
+        em[:, 0] = -0.2
+        toks = np.array([(i % 5) + 1 for i in range(L)], dtype=np.int32)
+        for i in range(L):
+            em[i * 9 + 2 : i * 9 + 5, toks[i]] = -0.05
+        bc = np.zeros(L + 1, dtype=np.float32)
+        sm = np.ones(T, dtype=np.uint8)
+        p_par, sc_par = _viterbi_unified_parallel(em, toks, bc, sm)
+        p_nog, sc_nog = _viterbi_unified_nogil(em, toks, bc, sm)
+        self.assertAlmostEqual(float(sc_par), float(sc_nog), places=4)
+        self.assertTrue(np.array_equal(p_par, p_nog))
+
 
 if __name__ == "__main__":
     unittest.main()

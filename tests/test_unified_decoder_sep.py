@@ -233,6 +233,55 @@ class TestUnifiedDecoderAndSeparation(unittest.TestCase):
         self.assertEqual(spans_with_sep[1][0].start, 10)
         self.assertAlmostEqual(score_with_sep, score_no_sep, places=4)
 
+    def test_mode1_conservative_word_skip_skips_unrecorded_and_keeps_spoken(self):
+        """Item 2 regression: ConstrainedCTCAligner (parallel=True) with Mode 1 skip penalty=6.5 skips an unrecorded
+        5+ phoneme clause cleanly with zero neighbor drift, while NEVER skipping a genuinely spoken clause."""
+        T, C = 120, 10
+        em = self._make_base_emission(T, C)
+        speech = np.ones(T, dtype=np.uint8)
+        # Clause 0 ([1, 2, 3, 4, 5]): spoken at frames 10..20
+        for idx, tok in enumerate([1, 2, 3, 4, 5]):
+            em[10 + idx * 2, tok] = -0.5
+        # Clause 1 ([6, 7, 8, 6, 7, 8]): UNRECORDED (nowhere in audio; em stays -9.5)
+        # Clause 2 ([2, 3, 4, 5, 1]): spoken weakly (whispered -3.0) at frames 70..80
+        for idx, tok in enumerate([2, 3, 4, 5, 1]):
+            em[70 + idx * 2, tok] = -3.0
+
+        targets = [[1, 2, 3, 4, 5], [6, 7, 8, 6, 7, 8], [2, 3, 4, 5, 1]]
+        flat_n = sum(len(x) for x in targets)
+        states_n = flat_n * 2 + 1
+        skip_prev = np.full(states_n, -1, dtype=np.int32)
+        skip_pen = np.zeros(states_n, dtype=np.float32)
+        cur = 0
+        for ln in targets:
+            n = len(ln)
+            skip_prev[2 * (cur + n)] = 2 * cur
+            skip_pen[2 * (cur + n)] = np.float32(n * 6.5)
+            cur += n
+
+        aligner = ConstrainedCTCAligner(
+            blank=0,
+            intra_blank_penalty=0.10,
+            subclause_blank_penalty=0.0,
+            n_pure_continuation_penalty=0.0,
+        )
+        spans = aligner(
+            em,
+            targets,
+            speech_frame_mask=speech,
+            skip_prev_state=skip_prev,
+            skip_penalty=skip_pen,
+        )
+        hm = aligner._last_hit_mask
+        # Clause 0 & Clause 2 MUST be kept at exact frames; Clause 1 MUST be skipped!
+        self.assertTrue(bool(np.any(hm[0:5])))
+        self.assertFalse(bool(np.any(hm[5:11])))
+        self.assertTrue(bool(np.any(hm[11:16])))
+        self.assertEqual(spans[0][0].start, 10)
+        self.assertEqual(spans[0][-1].start, 18)
+        self.assertEqual(spans[2][0].start, 70)
+        self.assertEqual(spans[2][-1].start, 78)
+
 
 if __name__ == "__main__":
     unittest.main()
