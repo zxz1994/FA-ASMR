@@ -384,6 +384,8 @@ class _SpeakerVoiceprintJudge:
         self.loo_acc = 0.0
         self.protos: Dict[str, np.ndarray] = {}
         self._mean_vec: Optional[np.ndarray] = None
+        self._calib_items: List[Tuple[str, float, float]] = []
+        self._per_spk_loo: Dict[str, float] = {}
         self._span_cache: Dict[Tuple[float, float], Optional[Dict[str, float]]] = {}
         self._wav = acoustic_ctx.get("_stereo_wav")
         self._sr = 16000
@@ -502,6 +504,8 @@ class _SpeakerVoiceprintJudge:
             return
 
         self._mean_vec = mean_v[0]
+        self._calib_items = list(calib_items)
+        self._per_spk_loo = {sp: correct[sp] / float(max(1, final_cnt[sp])) for sp in active_spks}
         for sp in active_spks:
             idxs = [k for k in range(n_cal) if raw_labels[k] == sp]
             pv = mat_c[idxs].mean(axis=0)
@@ -588,6 +592,206 @@ class _SpeakerVoiceprintJudge:
         own = scs[spk]
         best_oth = max(v for k, v in scs.items() if k != spk)
         return own - best_oth
+
+    def build_frame_voiceprint_penalties(
+        self,
+        total_frames: int,
+        speech_frame_mask: Optional[np.ndarray] = None,
+        log: Optional[Callable[[str], None]] = None,
+        *,
+        min_loo_acc: float = 0.80,
+        min_spk_loo: float = 0.75,
+        min_calib_per_spk: int = 5,
+        window_frames: int = 25,
+        margin_threshold: float = 0.20,
+        penalty_slope: float = 0.80,
+        max_penalty: float = 0.45,
+        chunk_frames: int = 3000,
+    ) -> Dict[str, np.ndarray]:
+        """仅当本轨浅层声纹通过严格 LOO >= 80% 门控时，提取 500ms 滑动窗帧级声纹负向惩罚。
+
+        设计原则：
+          1. 仅作负向温和扣分（0 ~ max_penalty），绝不对目标声优加正分，不破坏跳过弧与静音标定；
+          2. 门控不通过时直接返回空字典，0ms 额外前向开销、0 负优化风险；
+          3. 仅跑已缓存 MMS-FA 的前 4 层（FP16、单声道），约 0.4s/轨。
+        """
+        if not self.ready or self._w2v2 is None or self._wav is None or len(self.protos) < 2:
+            return {}
+        if self.loo_acc < float(min_loo_acc):
+            return {}
+        active_spks = list(self.protos.keys())
+        if any(self._per_spk_loo.get(sp, 0.0) < float(min_spk_loo) for sp in active_spks):
+            return {}
+        per_cnt = {sp: sum(1 for s, _, _ in self._calib_items if s == sp) for sp in active_spks}
+        if any(cnt < int(min_calib_per_spk) for cnt in per_cnt.values()):
+            return {}
+        if total_frames <= 0:
+            return {}
+
+        mono = (0.5 * (self._wav[0] + self._wav[1])).astype(np.float32)
+        n_samples = len(mono)
+        stride = 320  # 16kHz -> 20ms/frame
+        ch_samples = int(chunk_frames) * stride
+        h_all: Optional[np.ndarray] = None
+
+        f_cursor = 0
+        s_cursor = 0
+        while s_cursor < n_samples and f_cursor < total_frames:
+            s_end = min(n_samples, s_cursor + ch_samples)
+            seg = mono[s_cursor:s_end]
+            n_exp = min(total_frames - f_cursor, max(1, int(round((s_end - s_cursor) / float(stride)))))
+            if len(seg) < 640:
+                break
+            mx = float(np.max(np.abs(seg)))
+            if mx >= 1e-5:
+                t_in = torch.from_numpy((seg / mx).astype(np.float32)).unsqueeze(0).to(self._device)
+                with torch.inference_mode(), torch.autocast(
+                    device_type="cuda", dtype=torch.float16, enabled=(self._device.type == "cuda")
+                ):
+                    feats, _ = self._w2v2.extract_features(t_in, num_layers=4)
+                h_ch = ((feats[1][0].float() + feats[2][0].float() + feats[3][0].float()) / 3.0).cpu().numpy().astype(np.float32)
+                if h_all is None:
+                    h_all = np.zeros((total_frames, h_ch.shape[1]), dtype=np.float32)
+                n_copy = min(h_ch.shape[0], total_frames - f_cursor)
+                if n_copy > 0:
+                    h_all[f_cursor : f_cursor + n_copy] = h_ch[:n_copy]
+            f_cursor += n_exp
+            s_cursor = s_end
+
+        if h_all is None:
+            return {}
+
+        penalties, frame_loo = compute_frame_voiceprint_penalties_from_features(
+            h_frames=h_all,
+            calib_spans=self._calib_items,
+            speech_frame_mask=speech_frame_mask,
+            frame_sec=FRAME_SEC,
+            window_frames=window_frames,
+            min_loo_acc=min_loo_acc,
+            min_spk_loo=min_spk_loo,
+            min_calib_per_spk=min_calib_per_spk,
+            margin_threshold=margin_threshold,
+            penalty_slope=penalty_slope,
+            max_penalty=max_penalty,
+        )
+        if penalties and log is not None:
+            log(
+                f"  🧬 [帧级声纹偏置] 已启用 500ms 浅层声纹软引导 "
+                f"(frame_LOO={frame_loo*100:.1f}%, max_pen={max_penalty:.2f}, 说话人={len(penalties)})"
+            )
+        return penalties
+
+
+def compute_frame_voiceprint_penalties_from_features(
+    h_frames: np.ndarray,
+    calib_spans: Sequence[Tuple[str, float, float]],
+    speech_frame_mask: Optional[np.ndarray] = None,
+    *,
+    frame_sec: float = FRAME_SEC,
+    window_frames: int = 25,
+    min_loo_acc: float = 0.80,
+    min_spk_loo: float = 0.75,
+    min_calib_per_spk: int = 5,
+    margin_threshold: float = 0.20,
+    penalty_slope: float = 0.80,
+    max_penalty: float = 0.45,
+) -> Tuple[Dict[str, np.ndarray], float]:
+    """从逐帧浅层特征 (T, D) 与独白标定区间计算严格 LOO 门控的逐帧负向声纹惩罚。"""
+    if h_frames is None or h_frames.ndim != 2 or h_frames.shape[0] == 0:
+        return {}, 0.0
+    T, D = int(h_frames.shape[0]), int(h_frames.shape[1])
+
+    # 居中滑动平均 (window_frames=25 -> 500ms)，用边缘填充保持长度 T 且零相位偏移
+    w = max(1, int(window_frames))
+    if w > 1 and T >= 2:
+        half_l = w // 2
+        half_r = w - 1 - half_l
+        padded = np.pad(h_frames, ((half_l, half_r), (0, 0)), mode="edge")
+        cs = np.cumsum(np.vstack([np.zeros((1, D), dtype=np.float32), padded]), axis=0)
+        h_sm = ((cs[w:] - cs[:-w]) / float(w)).astype(np.float32)
+    else:
+        h_sm = h_frames.astype(np.float32, copy=False)
+
+    # 提取各标定独白句均值向量
+    cal_vecs: List[np.ndarray] = []
+    cal_labels: List[str] = []
+    for sp, st_s, en_s in calib_spans:
+        f0 = max(0, min(T - 1, int(round(float(st_s) / frame_sec))))
+        f1 = max(f0 + 1, min(T, int(round(float(en_s) / frame_sec))))
+        if f1 - f0 < 5:
+            continue
+        seg = h_sm[f0:f1]
+        if float(np.max(np.abs(seg))) < 1e-6:
+            continue
+        cal_vecs.append(seg.mean(axis=0))
+        cal_labels.append(str(sp))
+
+    spks = sorted(set(cal_labels))
+    if len(spks) < 2:
+        return {}, 0.0
+    counts = {s: sum(1 for lb in cal_labels if lb == s) for s in spks}
+    if any(c < int(min_calib_per_spk) for c in counts.values()):
+        return {}, 0.0
+
+    mat = np.stack(cal_vecs, axis=0).astype(np.float32)
+    n_cal = len(cal_labels)
+    ok_cnt = 0
+    correct = dict.fromkeys(spks, 0)
+    sum_all = mat.sum(axis=0)
+    for i in range(n_cal):
+        mean_fold = (sum_all - mat[i]) / float(n_cal - 1)
+        fold = mat - mean_fold
+        fold = fold / (np.linalg.norm(fold, axis=1, keepdims=True) + 1e-8)
+        p_loo: Dict[str, np.ndarray] = {}
+        for s in spks:
+            idxs = [k for k in range(n_cal) if k != i and cal_labels[k] == s]
+            if not idxs:
+                continue
+            pv = fold[idxs].mean(axis=0)
+            p_loo[s] = pv / (np.linalg.norm(pv) + 1e-8)
+        if len(p_loo) < 2:
+            continue
+        pred = max(p_loo.keys(), key=lambda s: float(np.dot(fold[i], p_loo[s])))
+        if pred == cal_labels[i]:
+            ok_cnt += 1
+            correct[pred] += 1
+
+    loo_acc = ok_cnt / float(max(1, n_cal))
+    if loo_acc < float(min_loo_acc) or any(correct[s] / float(counts[s]) < float(min_spk_loo) for s in spks):
+        return {}, float(loo_acc)
+
+    mean_v = mat.mean(axis=0, keepdims=True)
+    mat_c = mat - mean_v
+    cal_norms = np.linalg.norm(mat_c, axis=1, keepdims=True)
+    med_cal_norm = float(np.median(cal_norms)) if cal_norms.size > 0 else 1.0
+    mat_c = mat_c / (cal_norms + 1e-8)
+    protos: Dict[str, np.ndarray] = {}
+    for s in spks:
+        idxs = [k for k in range(n_cal) if cal_labels[k] == s]
+        pv = mat_c[idxs].mean(axis=0)
+        protos[s] = (pv / (np.linalg.norm(pv) + 1e-8)).astype(np.float32)
+
+    h_c = h_sm - mean_v
+    # 防止中性/双人混合帧 (h_c ≈ 0) 经 L2 归一化把极小噪声放大到单位长度产生假高余弦分
+    h_norms = np.maximum(np.linalg.norm(h_c, axis=1, keepdims=True), np.float32(0.35 * med_cal_norm + 1e-8))
+    h_norm = h_c / h_norms
+    sims = {s: (h_norm @ protos[s]).astype(np.float32) for s in spks}
+
+    sp_active = (
+        (np.asarray(speech_frame_mask, dtype=np.uint8) != 0)
+        if (speech_frame_mask is not None and len(speech_frame_mask) == T)
+        else np.ones(T, dtype=bool)
+    )
+    penalties: Dict[str, np.ndarray] = {}
+    for s in spks:
+        other_max = np.max(np.stack([sims[o] for o in spks if o != s], axis=0), axis=0)
+        margin = sims[s] - other_max  # < 0 表示该帧更像其他说话人
+        raw_pen = float(penalty_slope) * (-margin - float(margin_threshold))
+        pen = np.clip(raw_pen, 0.0, float(max_penalty)).astype(np.float32)
+        pen[~sp_active] = np.float32(0.0)
+        penalties[s] = pen
+
+    return penalties, float(loo_acc)
 
 
 def _resolve_same_text_swaps(

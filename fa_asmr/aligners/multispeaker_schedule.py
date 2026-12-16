@@ -196,6 +196,109 @@ def _score_clause_phoneme_lr_diff(
     }
 
 
+def _apply_channel_claims_to_emissions(
+    em_L_np: np.ndarray,
+    em_R_np: np.ndarray,
+    stereo_base_np: np.ndarray,
+    base_coop_np: np.ndarray,
+    valid_cls: Sequence[int],
+    blank_id: int,
+    ear_bias: float,
+    channel_claims: Sequence[Tuple[float, float, float, float]],
+    *,
+    vp_frame_penalty: Optional[np.ndarray] = None,
+    pad_sec: float = 0.05,
+    silence_floor: float = -3.50,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """在左右声道上分别施加音素互斥惩罚与严格门控的帧级声纹负向惩罚后再合成协同发射。"""
+    total_frames = int(em_L_np.shape[0])
+    l_mod = em_L_np.copy()
+    r_mod = em_R_np.copy()
+    st_mod = stereo_base_np.copy()
+
+    max_nb = np.max(base_coop_np[:, valid_cls], axis=1).astype(np.float32)
+    filler_logp = np.full(total_frames, -1.0e30, dtype=np.float32)
+    floor_f32 = np.float32(silence_floor)
+    simul_mask = np.zeros(total_frames, dtype=bool)
+    single_ear_mask = np.zeros(total_frames, dtype=bool)
+
+    for st_sec, en_sec, pen_l, pen_r in channel_claims:
+        st_f = max(0, min(total_frames, int(round((st_sec - pad_sec) / FRAME_SEC))))
+        en_f = max(st_f, min(total_frames, int(round((en_sec + pad_sec) / FRAME_SEC))))
+        if en_f <= st_f:
+            continue
+        if max(float(pen_l), float(pen_r)) < 1.50:
+            simul_mask[st_f:en_f] = True
+        if (pen_l > 0.0) != (pen_r > 0.0):
+            single_ear_mask[st_f:en_f] = True
+        if pen_l > 0.0:
+            cur_l = l_mod[st_f:en_f, valid_cls]
+            l_mod[st_f:en_f, valid_cls] = np.maximum(
+                cur_l - np.float32(pen_l),
+                np.minimum(cur_l, floor_f32),
+            )
+        if pen_r > 0.0:
+            cur_r = r_mod[st_f:en_f, valid_cls]
+            r_mod[st_f:en_f, valid_cls] = np.maximum(
+                cur_r - np.float32(pen_r),
+                np.minimum(cur_r, floor_f32),
+            )
+        pen_st = 0.5 * (pen_l + pen_r)
+        if pen_st > 0.0:
+            cur_s = st_mod[st_f:en_f, valid_cls]
+            st_mod[st_f:en_f, valid_cls] = np.maximum(
+                cur_s - np.float32(pen_st),
+                np.minimum(cur_s, floor_f32),
+            )
+        pen_both = min(pen_l, pen_r)
+        if pen_both > 0.0:
+            l_mod[st_f:en_f, blank_id] -= np.float32(pen_both)
+            r_mod[st_f:en_f, blank_id] -= np.float32(pen_both)
+            st_mod[st_f:en_f, blank_id] -= np.float32(pen_both)
+        orig_b = base_coop_np[st_f:en_f, blank_id]
+        filler_logp[st_f:en_f] = np.maximum(
+            filler_logp[st_f:en_f],
+            np.maximum(orig_b, max_nb[st_f:en_f] - np.float32(0.10)),
+        )
+
+    both_max = np.maximum(l_mod, r_mod) - np.float32(0.18)
+    coop_np = np.maximum(st_mod, both_max)
+    if abs(ear_bias) > 1e-3:
+        if ear_bias > 0:
+            w_pref = min(0.85, 0.50 + 0.25 * float(ear_bias))
+            pref, oth = l_mod, r_mod
+        else:
+            w_pref = min(0.85, 0.50 + 0.25 * float(-ear_bias))
+            pref, oth = r_mod, l_mod
+        biased = np.logaddexp(
+            pref + np.float32(np.log(w_pref)),
+            oth + np.float32(np.log(max(1e-4, 1.0 - w_pref))),
+        )
+        coop_np = np.maximum(biased, coop_np - np.float32(0.35))
+
+    # 注入严格门控的帧级声纹负向温和抑制（自动避开并发叠声与单耳免扣帧，不碰 blank）
+    if vp_frame_penalty is not None and len(vp_frame_penalty) == total_frames:
+        vp_eff = np.asarray(vp_frame_penalty, dtype=np.float32).copy()
+        vp_eff[simul_mask | single_ear_mask] = np.float32(0.0)
+        vp_mask = vp_eff > np.float32(1e-4)
+        if np.any(vp_mask):
+            cur_c = coop_np[vp_mask][:, valid_cls]
+            coop_np[np.ix_(vp_mask, valid_cls)] = np.maximum(
+                cur_c - vp_eff[vp_mask, None],
+                np.minimum(cur_c, floor_f32),
+            )
+            vp_fill = vp_eff >= np.float32(0.15)
+            if np.any(vp_fill):
+                orig_b_vp = base_coop_np[vp_fill, blank_id]
+                filler_logp[vp_fill] = np.maximum(
+                    filler_logp[vp_fill],
+                    np.maximum(orig_b_vp, max_nb[vp_fill] - np.float32(0.10)),
+                )
+
+    coop_np[:, blank_id] = st_mod[:, blank_id]
+    return coop_np.astype(np.float32), filler_logp
+
+
 def _build_claimed_acoustic_ctx(
     acoustic_ctx: Dict[str, Any],
     claimed_spans: List[Tuple[float, float, float]],
@@ -1469,68 +1572,22 @@ def align_multispeaker_or_reordered(
             ear_bias: float,
             channel_claims: List[Tuple[float, float, float, float]],
             pad_sec: float = 0.05,
+            vp_frame_penalty: Optional[np.ndarray] = None,
         ) -> Tuple[np.ndarray, np.ndarray]:
-            """在左右声道上分别施加音素互斥惩罚后再合成协同发射，且保证扣分不低于静音底噪 (-3.5)。"""
-            l_mod = em_L_np.copy()
-            r_mod = em_R_np.copy()
-            st_mod = stereo_base_np.copy()
-
+            """在左右声道上分别施加音素互斥惩罚与帧级声纹软抑制后再合成协同发射。"""
             base_coop = build_cooperative_stereo_emission(acoustic_ctx, ear_bias=ear_bias).detach().cpu().numpy()
-            max_nb = np.max(base_coop[:, valid_cls_all], axis=1).astype(np.float32)
-            filler_logp = np.full(total_frames_all, -1.0e30, dtype=np.float32)
-            silence_floor = np.float32(-3.50)
-
-            for st_sec, en_sec, pen_l, pen_r in channel_claims:
-                st_f = max(0, min(total_frames_all, int(round((st_sec - pad_sec) / FRAME_SEC))))
-                en_f = max(st_f, min(total_frames_all, int(round((en_sec + pad_sec) / FRAME_SEC))))
-                if en_f <= st_f:
-                    continue
-                if pen_l > 0.0:
-                    cur_l = l_mod[st_f:en_f, valid_cls_all]
-                    l_mod[st_f:en_f, valid_cls_all] = np.maximum(
-                        cur_l - np.float32(pen_l),
-                        np.minimum(cur_l, silence_floor),
-                    )
-                if pen_r > 0.0:
-                    cur_r = r_mod[st_f:en_f, valid_cls_all]
-                    r_mod[st_f:en_f, valid_cls_all] = np.maximum(
-                        cur_r - np.float32(pen_r),
-                        np.minimum(cur_r, silence_floor),
-                    )
-                pen_st = 0.5 * (pen_l + pen_r)
-                if pen_st > 0.0:
-                    cur_s = st_mod[st_f:en_f, valid_cls_all]
-                    st_mod[st_f:en_f, valid_cls_all] = np.maximum(
-                        cur_s - np.float32(pen_st),
-                        np.minimum(cur_s, silence_floor),
-                    )
-                pen_both = min(pen_l, pen_r)
-                if pen_both > 0.0:
-                    l_mod[st_f:en_f, blank_id] -= np.float32(pen_both)
-                    r_mod[st_f:en_f, blank_id] -= np.float32(pen_both)
-                    st_mod[st_f:en_f, blank_id] -= np.float32(pen_both)
-                orig_b = base_coop[st_f:en_f, blank_id]
-                filler_logp[st_f:en_f] = np.maximum(
-                    filler_logp[st_f:en_f],
-                    np.maximum(orig_b, max_nb[st_f:en_f] - np.float32(0.10)),
-                )
-
-            both_max = np.maximum(l_mod, r_mod) - np.float32(0.18)
-            coop_np = np.maximum(st_mod, both_max)
-            if abs(ear_bias) > 1e-3:
-                if ear_bias > 0:
-                    w_pref = min(0.85, 0.50 + 0.25 * float(ear_bias))
-                    pref, oth = l_mod, r_mod
-                else:
-                    w_pref = min(0.85, 0.50 + 0.25 * float(-ear_bias))
-                    pref, oth = r_mod, l_mod
-                biased = np.logaddexp(
-                    pref + np.float32(np.log(w_pref)),
-                    oth + np.float32(np.log(max(1e-4, 1.0 - w_pref))),
-                )
-                coop_np = np.maximum(biased, coop_np - np.float32(0.35))
-            coop_np[:, blank_id] = st_mod[:, blank_id]
-            return coop_np.astype(np.float32), filler_logp
+            return _apply_channel_claims_to_emissions(
+                em_L_np=em_L_np,
+                em_R_np=em_R_np,
+                stereo_base_np=stereo_base_np,
+                base_coop_np=base_coop,
+                valid_cls=valid_cls_all,
+                blank_id=blank_id,
+                ear_bias=ear_bias,
+                channel_claims=channel_claims,
+                vp_frame_penalty=vp_frame_penalty,
+                pad_sec=pad_sec,
+            )
 
         # ── 互斥迭代解码（支持乱序 + 音素级声道归属 + STFT 单声源并发保护） ───────
         _ref_spans = [
@@ -1695,6 +1752,11 @@ def align_multispeaker_or_reordered(
             acoustic_ctx, spk_chains, per_spk_results, ono_clause_flags, _is_solo_cached,
             log, clause_speakers, strict_solo=True, embedding_cache=embeddings,
         )
+        frame_vp_pens = early_judge.build_frame_voiceprint_penalties(
+            total_frames=total_frames_all,
+            speech_frame_mask=acoustic_ctx.get("speech_frame_mask"),
+            log=log,
+        )
         def arbitrate(history):
             return resolve_competition(
                 per_spk_results, clause_speakers, alignment_tokens, ono_clause_flags,
@@ -1709,12 +1771,15 @@ def align_multispeaker_or_reordered(
             for spk in sorted(active_speakers, key=lambda s: (_chain_mean_score(s), s)):
                 bias = ear_biases[spk]
                 claims = _claims_from_others(spk)
-                if abs(bias) <= 0.25 and not claims:
+                vp_pen_spk = frame_vp_pens.get(spk)
+                has_vp = vp_pen_spk is not None and bool(np.any(vp_pen_spk > 0.0))
+                if abs(bias) <= 0.25 and not claims and not has_vp:
                     continue
-                if claims:
+                if claims or has_vp:
                     em_np, filler_logp = _build_channel_claimed_emission(
                         ear_bias=bias,
                         channel_claims=claims,
+                        vp_frame_penalty=vp_pen_spk,
                     )
                 else:
                     em_np = build_cooperative_stereo_emission(acoustic_ctx, ear_bias=bias)
@@ -1727,7 +1792,7 @@ def align_multispeaker_or_reordered(
                     enable_silence_snap=enable_silence_snap,
                     acoustic_ctx=acoustic_ctx,
                     custom_emission_2d=em_np,
-                    enable_inter_line_filler=bool(claims),
+                    enable_inter_line_filler=bool(claims or has_vp),
                     enable_ono_skip=enable_ono_gate,
                     filler_frame_logp=filler_logp,
                     enable_word_skip=enable_word_skip,
