@@ -99,6 +99,18 @@ class TestOnoCorpusAndFilter(unittest.TestCase):
             with self.subTest(breath=breath):
                 self.assertTrue(is_easy_ono(breath))
 
+    def test_initial_ha_question_is_not_a_particle(self):
+        from fa_asmr.text import haruraw2norm as hn
+        for line, expected in (
+            ("は？うちを{選|えら}んだのは{確定|かくてい}してるから。", ["ha", "wa"]),
+            ("は?{何|なに}してるの", ["ha"]),
+            ("{私|わたし}は？", ["wa"]),
+            ("[は|wa]？{何|なに}してるの", ["wa"]),
+        ):
+            with self.subTest(line=line):
+                tokens = hn.process_haruhi_line(line, "auto", 0, 1)
+                self.assertEqual([t["pron"] for t in tokens if t["orig"] == "は"], expected)
+
     def test_same_spoken_calls_in_alignment_and_ono_deletion(self):
         from fa_asmr.aligners.multipersp_acoustic import _is_pure_sfx_clause
         from fa_asmr.pipeline.runner import _tokenize_for_alignment
@@ -176,6 +188,18 @@ class TestMergeShortForbiddenSpans(unittest.TestCase):
 
 
 class TestUnisonSpeakerBoundaryAndBlocklist(unittest.TestCase):
+    def test_cough_before_spoken_apology(self):
+        for surface in ("ぇほっ", "えほっ", "ェホッ", "えほっけほっ"):
+            self.assertTrue(is_easy_ono(surface), surface)
+        for surface in ("ごめっ", "ありがと", "えほん", "えほうまき", "ぇほっごめっ"):
+            self.assertFalse(is_easy_ono(surface), surface)
+
+    def test_isolated_swallow_does_not_consume_lexical_koku(self):
+        for surface in ("こくっ", "コクッ"):
+            self.assertTrue(is_easy_ono(surface), surface)
+        for surface in ("こく", "コク", "こくはく", "こくって", "こくっごめっ", "濃くっ"):
+            self.assertFalse(is_easy_ono(surface), surface)
+
     def test_ieei_in_ono_block_corpus(self):
         for w in ("イエーイ", "イエーイ！", "イェーイ", "イエイ", "ねー", "ねーー", "ネー", "ハーイ", "まー", "そー", "どー", "もー", "おーい"):
             self.assertTrue(ono_block_corpus.is_blocked(w), f"expected blocked: {w}")

@@ -129,7 +129,7 @@ python tools/compact_subs.py build  --jp-dir ./字幕（日文） --cn-dir ./字
 python tools/compact_subs.py verify --jp-dir ./字幕（日文） --cn-dir ./字幕（中文）
 ```
 
-> **免安装冻结版用户**：同样支持命令行调用 `FA-ASMR.exe --cli ... --json-out summary.json`（因冻结版为无控制台窗口模式，建议配合 `--json-out` 读取结构化结果）。
+> **免安装冻结版用户**：同样支持命令行无界面调用（CPU 版为 `FA-ASMR.exe`，GPU 版为 `FA-ASMR-GPU.exe`），完整覆盖 `--cli ...`、`--subs ...`（`compact_subs` 原地修轴与翻译构建）与 `--spatial-sep ...`（立体声空间分离）；建议配合 `--json-out summary.json` 读取结构化结果。
 
 ---
 
@@ -137,7 +137,7 @@ python tools/compact_subs.py verify --jp-dir ./字幕（日文） --cn-dir ./字
 
 ### 4.1 音频支持与配对规则
 
-* **支持音频格式**：`.wav`、`.mp3`、`.flac`、`.m4a`、`.ogg`、`.aac`、`.opus`、`.wma`。
+* **支持音频格式**：`.wav`、`.mp3`、`.flac`、`.ogg` 原生直读；`.m4a`、`.aac`、`.opus`、`.wma` 自动调用系统 `PATH` 或程序同级目录内的 `ffmpeg` 流式解码（无需落盘临时文件）。
 * **智能文件配对**：
   * **基础同名**：`01_话名.wav` 匹配 `01_话名.txt`（支持在台本文件名尾部附加角色后缀 `01_话名〖澄華〗〖天音〗.txt`）；
   * **双视角配对**：`01_A.wav` / `01_B.wav` 或 `トラック7‗主人公視点.wav` / `トラック7‗夫視点.wav` 自动归并匹配同基名台本；
@@ -166,18 +166,18 @@ python tools/compact_subs.py verify --jp-dir ./字幕（日文） --cn-dir ./字
 ```text
 FA-ASMR/
 ├── AGENTS.md                        # 外部 AI Agent 端到端操作与维护指南
-├── FA-ASMR_GUI.py                   # 桌面端启动器、--cli 路由与 --self-test 打包自检
-├── fa_asmr_cli.py                   # 无界面 CLI（--mode auto / --export-ruby / --ruby-map / --audit-separate / --only / --json）
+├── FA-ASMR_GUI.py                   # 桌面端启动器、--cli/--subs/--spatial-sep 路由与 --self-test 打包自检
+├── fa_asmr_cli.py                   # 无界面 CLI（--mode auto / --export-ruby / --ruby-map / --audit-separate / --keep-script-lines / --only / --json）
 ├── fa_asmr_spatial_sep.py           # 零依赖双耳立体声 ILD+IPD 空间分离工具（支持独立拆轨与体检联动）
 ├── lrc_end_extend.py                # 标准字幕行尾自然延长独立工具
 ├── fa_asmr/                         # 核心功能包（按职责分层组织）
-│   ├── core/                        # 基础运行与配置（np_compat.py / torch_bootstrap.py / advanced_config.py / i18n.py）
+│   ├── core/                        # 基础运行、音频解码与配置（np_compat.py / torch_bootstrap.py / audio_io.py / advanced_config.py / i18n.py）
 │   ├── text/                        # 文本规范、断句与拟声门控
 │   │   ├── clause.py                # 跨模块数据契约常量 (F)、子句边界与短句顿号桥接
 │   │   ├── haruraw2norm.py          # 汉字 / 假名 / 罗马音到 MMS-FA 音素转换
 │   │   ├── inline_leak_clean.py     # 内联振假名泄露自动清洗
 │   │   ├── ono_base.py / ono_filter.py / ono_block_corpus.py  # 拟声词多阶段守门与实词保护
-│   │   └── resegment.py / merge_short.py                      # 标点重分段与短句合并
+│   │   └── syntax_break.py / resegment.py / merge_short.py    # UniDic 语法×声学联合 DP 断句与短句合并
 │   ├── aligners/                    # 声学强制对齐核心算法
 │   │   ├── align.py                 # 单向对齐主引擎入口
 │   │   ├── align_model.py           # MMS-FA 加载、LoRA 注入、FP16 / INT8 推理
@@ -191,9 +191,11 @@ FA-ASMR/
 │   │   ├── pairing.py / ruby.py / subtitles.py                # 编码嗅探配对、分级注音词表、LRC/SRT 生成
 │   │   └── audit.py                 # 对齐后声学体检雷达、双视角联合体检、短词跳变检测与高危切片导出
 │   └── ui/                          # Obsidian Acoustic Console 暗色控制台界面
-│       ├── console.py               # 主窗口与运行控制
-│       └── widgets.py / matrix.py   # 主题控件与多轨编排矩阵
-├── tools/compact_subs.py            # 紧凑翻译导出 / 回填 .srt+.lrc / 1:1 一致性终检脚本
+│       ├── console.py               # 主窗口、停止队列、输出目录与运行控制
+│       └── widgets.py / matrix.py   # 主题控件、多轨编排矩阵与体检健康度徽章
+├── tools/                           # Stage 1 / Stage 3 配套自动化工具
+│   ├── extract_pdf_script.py        # 竖排 / 分栏 / 颜色分角色 PDF 台本探查与清洗提取脚本
+│   └── compact_subs.py              # 原地修轴 (patch) / 紧凑翻译导出 / 回填 .srt+.lrc / 1:1 一致性终检脚本
 ├── furigana/                        # 三层日语振假名注音引擎与异读覆盖表
 ├── lora/fa_asmr_v9e10.pt            # 内置 ASMR 专用 LoRA 适配器权重
 ├── tests/                           # 零依赖回归测试套件（标准库 unittest）

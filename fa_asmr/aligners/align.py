@@ -100,7 +100,8 @@ def align_audio_with_text(
 
     # 1. 加载音频
     if isinstance(audio_file_path, (str, Path)):
-        waveform, sample_rate = torchaudio.load(str(audio_file_path))
+        from fa_asmr.core.audio_io import load_audio_torch
+        waveform, sample_rate = load_audio_torch(audio_file_path)
     else:
         waveform = torch.as_tensor(audio_file_path).float()
         if waveform.ndim == 1:

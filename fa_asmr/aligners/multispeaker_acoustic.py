@@ -20,7 +20,7 @@ from fa_asmr.aligners.align_acoustic import (
     stereo_ctc_better_ear_log_mixture,
 )
 from fa_asmr.aligners.align_model import compute_emission
-from fa_asmr.aligners.align_post import _post_process_tokens
+from fa_asmr.aligners.align_post import _is_isolated_gasp_line, _post_process_tokens
 from fa_asmr.aligners.align_utils import (
     _build_head_standalone_n_flag,
     _canonicalize_line_tokens,
@@ -269,7 +269,8 @@ def extract_acoustic_context(
     ignored_classes = (() if wildcard is None else (int(wildcard),))
 
     if isinstance(audio_file_path, (str, Path)):
-        waveform, sample_rate = torchaudio.load(str(audio_file_path))
+        from fa_asmr.core.audio_io import load_audio_torch
+        waveform, sample_rate = load_audio_torch(audio_file_path)
     else:
         waveform = torch.as_tensor(audio_file_path).float()
         if waveform.ndim == 1:
@@ -372,6 +373,8 @@ class _SpeakerVoiceprintJudge:
         is_solo_cached: Callable[[float, float], bool],
         log: Callable[[str], None],
         clause_speakers: Optional[Sequence[Any]] = None,
+        strict_solo: bool = False,
+        embedding_cache: Optional[Dict[Tuple[float, float], Optional[np.ndarray]]] = None,
     ) -> None:
         self.ready = False
         self.loo_acc = 0.0
@@ -382,6 +385,7 @@ class _SpeakerVoiceprintJudge:
         self._sr = 16000
         self._w2v2 = None
         self._device = None
+        self._embedding_cache = embedding_cache
 
         if self._wav is None or self._wav.ndim != 2 or self._wav.shape[1] < self._sr:
             return
@@ -413,19 +417,29 @@ class _SpeakerVoiceprintJudge:
                 lst.append((float(inf["st"]), float(inf["en"]), float(inf["score"]), ci))
             all_spans_by_spk[sp] = lst
 
+        # 初对齐时连短句、弱句和齐声都可能污染独白样本。
+        blockers = all_spans_by_spk
+        if strict_solo:
+            blockers = {
+                sp: [(inf["st"], inf["en"], inf["score"], ci)
+                     for ci, row in items.items() if not (inf := _clause_summary(row))["skipped"]]
+                for sp, items in per_spk_results.items()
+            }
         calib_items: List[Tuple[str, float, float]] = []
         for sp in active_spks:
             cands = []
             for st_s, en_s, sc_s, _ in all_spans_by_spk[sp]:
                 # 排除与他方重叠的句子
                 ov_other = any(
-                    min(en_s, e2) - max(st_s, s2) > 0.15
-                    for osp, olst in all_spans_by_spk.items() if osp != sp
+                    min(en_s, e2) - max(st_s, s2) > (0.0 if strict_solo else 0.15)
+                    for osp, olst in blockers.items() if osp != sp
                     for s2, e2, _, _ in olst
                 )
                 if ov_other:
                     continue
                 solo_bonus = 1.0 if is_solo_cached(st_s, en_s) else 0.0
+                if strict_solo and not solo_bonus:
+                    continue
                 cands.append((solo_bonus, sc_s, min(4.0, en_s - st_s), st_s, en_s))
             cands.sort(reverse=True)
             for _, _, _, st_s, en_s in cands[:20]:
@@ -455,20 +469,30 @@ class _SpeakerVoiceprintJudge:
         # 留一法自检门控：仅当本轨浅层声纹真实可分（LOO >= 72%）时启用
         n_cal = len(raw_labels)
         ok_cnt = 0
+        correct = dict.fromkeys(active_spks, 0)
         for i in range(n_cal):
+            fold = mat_c
+            if strict_solo:
+                # 自检样本也不得参与中心化。
+                fold = mat - (mat.sum(axis=0) - mat[i]) / (n_cal - 1)
+                fold /= np.linalg.norm(fold, axis=1, keepdims=True) + 1e-8
             p_loo: Dict[str, np.ndarray] = {}
             for sp in active_spks:
                 idxs = [k for k in range(n_cal) if k != i and raw_labels[k] == sp]
                 if not idxs:
                     continue
-                pv = mat_c[idxs].mean(axis=0)
+                pv = fold[idxs].mean(axis=0)
                 p_loo[sp] = pv / (np.linalg.norm(pv) + 1e-8)
             if len(p_loo) < 2:
                 continue
-            pred = max(p_loo.keys(), key=lambda s: float(np.dot(mat_c[i], p_loo[s])))
+            pred = max(p_loo.keys(), key=lambda s: float(np.dot(fold[i], p_loo[s])))
             if pred == raw_labels[i]:
                 ok_cnt += 1
+                correct[pred] += 1
         self.loo_acc = ok_cnt / float(max(1, n_cal))
+        if strict_solo and any(correct[s] / final_cnt[s] < .72 for s in active_spks):
+            log(f"  [早期声纹] 有角色独白留一命中率不足 72%，跳过。命中 {correct} / {final_cnt}")
+            return
         if self.loo_acc < 0.72:
             log(f"  ℹ [浅层声纹门控] L2-L4 留一法区分率 {self.loo_acc*100:.1f}% < 72%，本轨自动关闭声纹裁决")
             return
@@ -482,6 +506,15 @@ class _SpeakerVoiceprintJudge:
         log(f"  🧬 [浅层声纹原型] 已复用 MMS-FA L2-L4 特征标定 {len(active_spks)} 位说话人 (LOO={self.loo_acc*100:.1f}%, 样本={final_cnt})")
 
     def _extract_raw_embedding(self, st_s: float, en_s: float) -> Optional[np.ndarray]:
+        cache = self._embedding_cache
+        if cache is None:
+            return self._compute_embedding(st_s, en_s)
+        key = (st_s, en_s)
+        if key not in cache:
+            cache[key] = self._compute_embedding(st_s, en_s)
+        return cache[key]
+
+    def _compute_embedding(self, st_s: float, en_s: float) -> Optional[np.ndarray]:
         if self._w2v2 is None or self._wav is None:
             return None
         sr = self._sr
@@ -641,7 +674,7 @@ def _resolve_same_text_swaps(
             if len(res_a) != len(res_b):
                 continue
             for ra, rb in zip(res_a, res_b):
-                for key in ("original_start", "original_end", "start", "end", "score"):
+                for key in ("original_start", "original_end", "start", "end", "score", "_phone_spans", "_phone_spans_ref"):
                     has_a, has_b = key in ra, key in rb
                     if has_a and has_b:
                         ra[key], rb[key] = rb[key], ra[key]
@@ -971,8 +1004,8 @@ def _align_clauses_with_context(
     )
 
     _hit_mask = aligner._last_hit_mask
+    _skipped_lines = set()
     if _hit_mask is not None:
-        _skipped_lines = set()
         _skipped_word_lines = []
         for _li, (_st_t, _en_t) in enumerate(_clause_tok_spans):
             if _en_t > _st_t and not bool(np.any(_hit_mask[_st_t:_en_t])):
@@ -997,6 +1030,75 @@ def _align_clauses_with_context(
                 log_callback(
                     f"  ⏭ [未发音台词跳过] 检测到音频中未念该台词，已自动跳过避免挤压正常字幕: {spk_str}「{txt}」"
                 )
+
+    # 保留解码阶段每个发音单元的真实命中音素帧范围，供调度器在原始左右耳矩阵上计算声道差。
+    _ignored_set = set(int(c) for c in ignored_classes)
+    _res_cursor = 0
+    for _li, (_spans_li, _pl) in enumerate(zip(grouped_spans, lines)):
+        _nt_orig = len(_pl.get("tokens", []))
+        if _nt_orig == 0:
+            continue
+        _n_raw = int(_pl.get("n_raw", _nt_orig))
+        _raw_tokens = _pl.get("raw_tokens") or _pl["tokens"]
+        _is_gasp = _is_isolated_gasp_line(_raw_tokens)
+        _orig_idx = _pl.get("orig_idx") or []
+        _orig_to_ci = {orig_j: ci_k for ci_k, orig_j in enumerate(_orig_idx)}
+        _ranges = _pl.get("token_id_ranges") or []
+        _ii_folds = _pl.get("ii_folds") or []
+        _first_to_second = {f_i: s_i for f_i, s_i in _ii_folds}
+        _base_t = _clause_tok_spans[_li][0] if _li < len(_clause_tok_spans) else 0
+        _line_skipped = _li in _skipped_lines
+
+        for _j in range(_n_raw):
+            _r_idx = _res_cursor + _j
+            if _r_idx >= len(results):
+                break
+            _r = results[_r_idx]
+            if (
+                _line_skipped
+                or _is_gasp
+                or not _orig_idx
+                or _j not in _orig_to_ci
+                or _r.get("original_start") is None
+                or _r.get("original_end") is None
+            ):
+                _r["_phone_spans"] = ()
+                continue
+
+            _ci_k = _orig_to_ci[_j]
+            if _ci_k >= len(_ranges):
+                _r["_phone_spans"] = ()
+                continue
+
+            _st_id, _en_id = _ranges[_ci_k]
+            _u_st_s = float(_r["original_start"])
+            _u_en_s = float(_r["original_end"])
+            _full_en_s = _u_en_s
+            if _j in _first_to_second:
+                _j2 = _first_to_second[_j]
+                if _j2 < _n_raw and (_res_cursor + _j2) < len(results):
+                    _r2 = results[_res_cursor + _j2]
+                    if _r2.get("original_end") is not None:
+                        _full_en_s = max(_full_en_s, float(_r2["original_end"]))
+            _u_st_f = int(round(_u_st_s / FRAME_SEC))
+            _u_en_f = int(round(_full_en_s / FRAME_SEC))
+
+            _p_spans: List[Tuple[int, int, int]] = []
+            for _p_idx in range(_st_id, min(_en_id, len(_spans_li))):
+                if _hit_mask is not None and (_base_t + _p_idx) < len(_hit_mask):
+                    if not bool(_hit_mask[_base_t + _p_idx]):
+                        continue
+                _sp = _spans_li[_p_idx]
+                _tid = int(_sp.token)
+                if _tid == blank or _tid in _ignored_set:
+                    continue
+                _c_st = max(int(_sp.start), _u_st_f)
+                _c_en = min(int(_sp.end), _u_en_f)
+                if _c_en > _c_st:
+                    _p_spans.append((_tid, _c_st, _c_en))
+            _r["_phone_spans"] = tuple(_p_spans)
+            _r["_phone_spans_ref"] = (_u_st_s, _u_en_s)
+        _res_cursor += _n_raw
 
     for r in results:
         if r.get("original_start") is not None:

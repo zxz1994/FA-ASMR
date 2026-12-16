@@ -135,6 +135,18 @@ class TaskMatrixController:
     def set_task_status(self, iid: str, status: str) -> None:
         if iid in self.task_store:
             self.task_store[iid]["status"] = status
+            if status in ("pending", "running"):
+                self.task_store[iid].pop("audit_info", None)
+            self.render_all_cards()
+
+    def set_task_audit(self, iid: str, audit_info: Optional[dict], output_dir: Optional[str] = None) -> None:
+        if iid in self.task_store:
+            if audit_info is not None:
+                self.task_store[iid]["audit_info"] = audit_info
+            if output_dir:
+                self.task_store[iid]["output_dir"] = output_dir
+            else:
+                self.task_store[iid].pop("output_dir", None)
             self.render_all_cards()
 
     def is_persp_visible(self) -> bool:
@@ -438,6 +450,8 @@ class TaskMatrixController:
                 led_col, badge_fg, badge_bg, badge_txt = ACCENT_HOVER, ACCENT_HOVER, ACCENT_DIM, tr("status_running")
             elif st == "done":
                 led_col, badge_fg, badge_bg, badge_txt = EMERALD, EMERALD, EMERALD_DIM, tr("status_done")
+            elif st == "cancelled":
+                led_col, badge_fg, badge_bg, badge_txt = AMBER, AMBER, AMBER_DIM, _etr("status_cancelled")
             elif st == "failed":
                 led_col, badge_fg, badge_bg, badge_txt = CRIMSON, CRIMSON, CRIMSON_DIM, tr("status_failed")
             elif incomplete:
@@ -479,11 +493,36 @@ class TaskMatrixController:
             )
             name_lbl.pack(anchor="w", fill=tk.X)
             ToolTip(name_lbl, t_name)
+            pill_row = tk.Frame(meta_box, bg=row_bg)
+            pill_row.pack(anchor="w", pady=(_s(3), 0))
             st_pill = tk.Label(
-                meta_box, text=badge_txt, font=(FONT, 7, "bold"),
+                pill_row, text=badge_txt, font=(FONT, 7, "bold"),
                 fg=badge_fg, bg=badge_bg, padx=_s(6), pady=_s(1),
             )
-            st_pill.pack(anchor="w", pady=(_s(3), 0))
+            st_pill.pack(side=tk.LEFT)
+
+            audit_info = task.get("audit_info") if st == "done" else None
+            if isinstance(audit_info, dict):
+                pri_cnt = int(audit_info.get("priority_count", 0))
+                susp_cnt = int(audit_info.get("suspect_count", 0))
+                gap_cnt = int(audit_info.get("gap_count", 0))
+                med_sc = float(audit_info.get("median_score", 0.0))
+                if pri_cnt > 0 or gap_cnt > 0:
+                    a_txt = _etr("audit_warn").format(count=max(pri_cnt, gap_cnt))
+                    a_fg, a_bg = AMBER, AMBER_DIM
+                else:
+                    a_txt = _etr("audit_ok")
+                    a_fg, a_bg = EMERALD, EMERALD_DIM
+                a_pill = tk.Label(
+                    pill_row, text=a_txt, font=(FONT, 7, "bold"),
+                    fg=a_fg, bg=a_bg, padx=_s(5), pady=_s(1), cursor="hand2",
+                )
+                a_pill.pack(side=tk.LEFT, padx=(_s(4), 0))
+                a_pill.bind("<Button-1>", lambda _e: self._ensure_console_open())
+                ToolTip(
+                    a_pill,
+                    f"基线中位分 {med_sc:.2f} · 高危复核 {pri_cnt} · 可疑句 {susp_cnt} · 活跃语音空档 {gap_cnt}（点击展开日志定位）",
+                )
 
             # 列 2：台本槽位
             s_chip = self._make_slot_chip(
@@ -1002,11 +1041,21 @@ class TaskMatrixController:
                     parent=self.root,
                 )
 
-        def _view_output(ext: str):
+        def _resolve_out_file(ext: str) -> Optional[str]:
             audio = item.get("audio")
             if not audio:
+                return None
+            out_dir = item.get("output_dir")
+            if out_dir:
+                cand = os.path.join(out_dir, os.path.splitext(os.path.basename(audio))[0] + ext)
+                if os.path.exists(cand):
+                    return cand
+            return os.path.splitext(audio)[0] + ext
+
+        def _view_output(ext: str):
+            out_path = _resolve_out_file(ext)
+            if not out_path:
                 return
-            out_path = os.path.splitext(audio)[0] + ext
             if os.path.exists(out_path):
                 _open_file(out_path)
             else:
@@ -1051,19 +1100,25 @@ class TaskMatrixController:
             return
         audio = item.get("audio")
         if audio:
+            out_dir = item.get("output_dir")
+            base_name = os.path.splitext(os.path.basename(audio))[0]
             for ext in (".srt", ".lrc"):
-                out_path = os.path.splitext(audio)[0] + ext
-                if os.path.exists(out_path):
-                    try:
-                        os.startfile(os.path.normpath(out_path))
-                    except Exception as e:
-                        self._append_log(f"打开字幕失败 ({out_path}): {type(e).__name__}: {e}")
-                        messagebox.showerror(
-                            tr("msg_open_failed_title"),
-                            tr("msg_open_subtitle_failed_text", path=out_path, error=f"{type(e).__name__}: {e}"),
-                            parent=self.root,
-                        )
-                    return
+                cands = []
+                if out_dir:
+                    cands.append(os.path.join(out_dir, base_name + ext))
+                cands.append(os.path.splitext(audio)[0] + ext)
+                for out_path in cands:
+                    if os.path.exists(out_path):
+                        try:
+                            os.startfile(os.path.normpath(out_path))
+                        except Exception as e:
+                            self._append_log(f"打开字幕失败 ({out_path}): {type(e).__name__}: {e}")
+                            messagebox.showerror(
+                                tr("msg_open_failed_title"),
+                                tr("msg_open_subtitle_failed_text", path=out_path, error=f"{type(e).__name__}: {e}"),
+                                parent=self.root,
+                            )
+                        return
         target = audio or item.get("script")
         if target and os.path.exists(target):
             try:

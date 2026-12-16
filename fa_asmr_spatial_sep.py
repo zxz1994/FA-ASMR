@@ -260,43 +260,15 @@ def detect_overlap_windows(
 
 
 def _probe_audio_duration(audio_path: str) -> float:
-    """获取音频总时长（秒），优先 soundfile，mp3/m4a 自动回退 torchaudio。"""
-    import soundfile as sf
-
-    try:
-        info = sf.info(audio_path)
-        return (info.frames / float(info.samplerate)) if info.samplerate > 0 else 0.0
-    except Exception:
-        import torchaudio
-        info = torchaudio.info(audio_path)
-        return (info.num_frames / float(info.sample_rate)) if info.sample_rate > 0 else 0.0
+    """获取音频总时长（秒），优先 soundfile，mp3/m4a 自动回退 torchaudio / ffmpeg。"""
+    from fa_asmr.core.audio_io import probe_audio_duration
+    return probe_audio_duration(audio_path)
 
 
 def _read_stereo_audio(audio_path: str, start_sec: Optional[float] = None, end_sec: Optional[float] = None) -> Tuple[np.ndarray, int]:
-    """读取完整或局部立体声音频（优先 soundfile，自动兼容 flac/wav/ogg；mp3/m4a 回退 torchaudio）。"""
-    import soundfile as sf
-
-    try:
-        info = sf.info(audio_path)
-        sr = int(info.samplerate)
-        total_f = int(info.frames)
-        f_start = max(0, int(round((start_sec or 0.0) * sr)))
-        f_stop = total_f if end_sec is None else min(total_f, int(round(end_sec * sr)))
-        if f_stop <= f_start:
-            raise ValueError(f"无效时间区间: start={start_sec}, end={end_sec} (总时长 {total_f / sr:.2f}s)")
-        data, sr = sf.read(audio_path, start=f_start, stop=f_stop, dtype="float32", always_2d=True)
-        return data.T, sr
-    except Exception:
-        import torchaudio
-        info = torchaudio.info(audio_path)
-        sr = int(info.sample_rate)
-        total_f = int(info.num_frames)
-        f_start = max(0, int(round((start_sec or 0.0) * sr)))
-        f_stop = total_f if end_sec is None else min(total_f, int(round(end_sec * sr)))
-        if f_stop <= f_start:
-            raise ValueError(f"无效时间区间: start={start_sec}, end={end_sec}")
-        wav, sr = torchaudio.load(audio_path, frame_offset=f_start, num_frames=f_stop - f_start)
-        return wav.detach().cpu().numpy().astype(np.float32), int(sr)
+    """读取完整或局部立体声音频（优先 soundfile，自动兼容 flac/wav/ogg；mp3/m4a/wma 回退 torchaudio / ffmpeg）。"""
+    from fa_asmr.core.audio_io import load_audio_numpy
+    return load_audio_numpy(audio_path, start_sec=start_sec, end_sec=end_sec)
 
 
 def has_stereo_spatial_spread(

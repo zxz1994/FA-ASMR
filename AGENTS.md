@@ -23,9 +23,19 @@
 
 ### 阶段 1：原始台本 / PDF 提取与清洗（Agent 执行）
 
-#### 1.1 竖排 / 分栏 / 颜色区分角色的 PDF 提取规范（`PyMuPDF` / `fitz`）
+#### 1.1 竖排 / 分栏 / 颜色区分角色的 PDF 提取规范（内置工具 `tools/extract_pdf_script.py`）
 
-许多官方日文 ASMR 台本采用**竖排（縦書き）**、**上下多栏**或**纯字体颜色区分声优**，提取前必须先检查 `page.get_text("dict")`：
+许多官方日文 ASMR 台本采用**竖排（縦書き）**、**上下多栏**或**纯字体颜色区分声优**。优先直接使用仓库内置工具 `tools/extract_pdf_script.py`（两步探查提取，免反复手写临时 `PyMuPDF` 脚本）：
+
+```bash
+# 1. 探查 PDF 横/竖排方向、页尺寸、字号分布与 RGB 颜色样句
+python tools/extract_pdf_script.py inspect ./台本.pdf --pages 1-5
+
+# 2. 按颜色→角色映射提取清洗后台本（支持 IGNORE 过滤 SE/动作色块、竖排 x 聚类、底边跨列续行与内联注音转 {漢字|かんじ}）
+python tools/extract_pdf_script.py extract ./台本.pdf --out ./01.txt --color-map "#000000=澄華,#ff0000=天音,#0000ff=IGNORE" --json
+```
+
+若遇到极特殊版式需手工定制 `PyMuPDF` (`fitz`) 解析，须遵守以下底层规范：
 
 1. **排版方向与列聚类**：
    - 竖排 PDF 的列按 **从右到左（`x` 降序）** 排列，列内字符按 **从上到下（`y` 升序）** 排列；
@@ -154,8 +164,9 @@ python fa_asmr_cli.py --audio ./01_A.wav --audio-b ./01_B.wav --script ./01.txt 
 - `--audit-clips-dir <目录>`：合并相邻异常窗并切出**纯 ASCII 中性命名**审听 WAV（如 `t02_8f31c9_suspect_01_L10_0.9s_4.3s.wav`，在 `audit.json` 的 `review_clips` 中保留 `source_stem`/`source_audio` 映射，防止原文件名敏感词触发多模态安全拦截）；默认仅切 `priority_review` 高危必审项与缺句空档（加 `--audit-clips-all` 可切全部轻度低分项）；
 - `--audit-clips-compact`：将审听切片转为 16kHz 单声道 PCM16（空间分离仍先在原生立体声上执行，确保分离精度不变），体积缩小约 80%–90%，大幅降低多模态听审开销；
 - `--audit-separate` / `--audit-sep-sources 0|2|3|4`：正向联动立体声空间分离（`0` 自动判定：**单人轨保留完整体检与原声切片，仅自动跳过空间拆轨**；多人轨按说话人数自动选 2 或 3 路）；利用人头麦双耳相干度 `MSC` + 跨声道残差 `cres` 仅对真叠声段拆出左/中/右干声 WAV（写入 `separated_wavs`）；
+- `--keep-script-lines`：严格保留原台本换行出轴（关闭 UniDic 语法×声学联合 DP 断行与短句合并，适配已手工精排换行的台本；单人/多人/双视角均生效）；
 - `--no-ono-gate`：临时关闭内置拟声守门（保留全部拟声词原始时间戳供 Agent 自行精修）；
-- `--json-out <文件路径>`：将结构化 JSON 摘要写入文件（适用于打包后无控制台 `console=False` 的 `FA-ASMR.exe --cli ...` 场景）。
+- `--json-out <文件路径>`：将结构化 JSON 摘要写入文件（适用于打包后免安装版 `FA-ASMR.exe` / `FA-ASMR-GPU.exe` 调用；便携版同时支持 `--cli`、`--subs` 与 `--spatial-sep` 无界面子命令）。
 
 #### 4. 体检复核与日轴定稿（默认原地修轴，无重大错误严禁全局重跑）
 
@@ -243,8 +254,8 @@ python fa_asmr_cli.py --audio ./01_A.wav --audio-b ./01_B.wav --script ./01.txt 
    - 仅做最小增量修复，不要为了“代码整洁”主动重构算法核。
 2. **清晰的分层入口**：
    - **根目录外部/CI 入口（仅 7 个 `.py`）**：`FA-ASMR_GUI.py`（桌面启动器）、`fa_asmr_cli.py`（无界面 CLI）、`fa_asmr_spatial_sep.py`（独立立体声分离工具）、`lrc_end_extend.py`（字幕尾端延展工具），以及打包/构建脚本 `build_in_ci.py`、`prepare_embedded_torch.py`、`_collect_stdlib.py`；
-   - `fa_asmr/core/`：`np_compat.py`（NumPy/SciPy 兼容垫片）、`torch_bootstrap.py`（内置 PyTorch 引导）、`advanced_config.py`（进阶硬件配置）、`i18n.py`（三语词典）；
-   - `fa_asmr/text/`：`clause.py`、`ono_block_corpus.py`、`ono_base.py`、`ono_filter.py`、`resegment.py`、`merge_short.py`、`haruraw2norm.py`、`inline_leak_clean.py`；
+   - `fa_asmr/core/`：`np_compat.py`（NumPy/SciPy 兼容垫片）、`torch_bootstrap.py`（内置 PyTorch 引导）、`advanced_config.py`（进阶硬件配置）、`audio_io.py`（统一音频解码与 FFmpeg 流式回退）、`i18n.py`（三语词典）；
+   - `fa_asmr/text/`：`clause.py`、`ono_block_corpus.py`、`ono_base.py`、`ono_filter.py`、`syntax_break.py`、`resegment.py`、`merge_short.py`、`haruraw2norm.py`、`inline_leak_clean.py`；
    - `fa_asmr/aligners/`：`align.py`、`align_model.py`、`align_acoustic.py`、`align_trellis.py`、`align_post.py`、`align_utils.py`，多人引擎（`multispeaker.py` + `multispeaker_*.py`）与双视角引擎（`multiperspective.py` + `multipersp_*.py`）；
    - `fa_asmr/pipeline/`：`runner.py`（核心流水线总控）、`pairing.py`（编码嗅探、说话人切分、批量配对）、`ruby.py`（`AutoRuby` 单例、`ruby-map` 覆写与词表提取）、`subtitles.py`（LRC/SRT 组装与齐声合并）、`audit.py`（对齐后声学体检雷达）；
    - `fa_asmr/ui/`：`console.py`（暗色音频控制台主界面）、`widgets.py`（主题控件）、`matrix.py`（多轨编排矩阵）；

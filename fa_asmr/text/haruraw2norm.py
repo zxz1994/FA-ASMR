@@ -1020,6 +1020,10 @@ def _fix_ha_he(result):
                 if result[i]['type'] in (2, 3):
                     try:
                         if result[i]['orig'] == 'は' and line_roma_proc[i] == 'wa':
+                            # 行首独立的「は？」是感叹词。后文含汉字时也保留原读音。
+                            if (i == 0 and result[i]['type'] == 3 and len(result) > 1
+                                    and result[1]['orig'] in ('?', '？')):
+                                continue
                             result[i]['pron'] = 'wa'
                         elif result[i]['orig'] == 'へ' and line_roma_proc[i] == 'e':
                             result[i]['pron'] = 'e'

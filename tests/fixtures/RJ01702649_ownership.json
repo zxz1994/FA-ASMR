@@ -1,0 +1,20 @@
+[
+  {"track":"01_", "speaker":"玲奈", "text":"は？", "start":248.85, "exact":true},
+  {"track":"01_", "speaker":"陽菜羽", "text":"女の子とお付き合い", "start":270.7, "interior":true},
+  {"track":"01_", "speaker":"玲奈", "text":"でも美大行きたいなら", "start":276.9},
+  {"track":"01_", "speaker":"美雨", "text":"急にどうしたんですか", "start":522.2, "interior":true},
+  {"track":"01_", "speaker":"玲奈", "text":"部のためでしょ", "start":524.5},
+  {"track":"02_", "speaker":"玲奈", "text":"なっ", "start":151.8, "exact":true},
+  {"track":"02_", "speaker":"玲奈", "text":"何ゆってんの", "start":152.8},
+  {"track":"02_", "speaker":"玲奈", "text":"は？", "start":1404.9, "exact":true},
+  {"track":"05_", "speaker":"玲奈", "text":"来たんだ", "start":15.3},
+  {"track":"05_", "speaker":"玲奈", "text":"今日遅くない", "start":18.6},
+  {"track":"05_", "speaker":"陽菜羽", "text":"ならうちにしなよー", "start":61.8, "overlap":"club", "interior":true},
+  {"track":"05_", "speaker":"美雨", "text":"てか槍峰先輩って", "start":63.0, "overlap":"club"},
+  {"track":"09B_", "speaker":"美雨", "text":"良かったですねー", "start":592.5, "overlap":"reply", "interior":true},
+  {"track":"09B_", "speaker":"陽菜羽", "text":"ま待ってっ", "start":592.4, "overlap":"reply"},
+  {"track":"12B_", "speaker":"玲奈", "text":"そんな嬉しそうな顔で", "start":348.9},
+  {"track":"12B_", "speaker":"陽菜羽", "text":"はーい", "start":517.2},
+  {"track":"12B_", "speaker":"玲奈", "text":"こんな何様の", "start":840.9},
+  {"track":"12B_", "speaker":"玲奈", "text":"が頑張ってないから", "start":882.12, "uncertain":true}
+]

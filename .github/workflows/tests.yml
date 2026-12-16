@@ -1,0 +1,38 @@
+name: Unit & Architecture Tests
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+
+jobs:
+  test:
+    name: Unittest (Windows / Python 3.12)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install Test Dependencies (CPU PyTorch, no heavy model weights)
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          pip install --only-binary=:all: numpy scipy
+          pip install torch==2.6.0+cpu torchaudio==2.6.0+cpu --index-url https://download.pytorch.org/whl/cpu
+          pip install --prefer-binary --no-build-isolation -r requirements.txt
+          pip install --no-deps yomikata
+
+      - name: Run Regression Test Suite
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
+        run: |
+          python -m unittest discover -s tests -v

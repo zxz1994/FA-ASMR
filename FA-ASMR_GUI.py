@@ -2,39 +2,43 @@
 """FA-ASMR V2 批量强制对齐工具 · Obsidian Acoustic Console 桌面启动器
 - 拖放/选择多组台本+音频文件，自动按文件名配对（单人 / 多人 / 双视角）
 - 自动多编码嗅探与台本注音 → MMS-FA + LoRA 双声道 Better-Ear 全局对齐 → 标准 LRC/SRT 输出
-- 核心无界面管线位于 fa_asmr_pipeline.py，支持 --cli 无界面调用与 --self-test 打包自检
+- 核心无界面管线位于 fa_asmr/pipeline/runner.py，支持 --cli / --subs / --spatial-sep 无界面调用与 --self-test 打包自检
 """
 from __future__ import annotations
 from typing import Optional, Dict, Any
 
 import sys, os, io, re, time, threading, copy, difflib
 
+_HEADLESS_FLAGS = ("--cli", "--subs", "--compact-subs", "--spatial-sep", "--self-test")
+_IS_HEADLESS_INVOCATION = any(flag in sys.argv[1:] for flag in _HEADLESS_FLAGS)
+
 # ── windowed (console=False) 冻结模式下绑定标准流 ──────────────────────────
 # PyInstaller 的 windowed bootloader 会把 sys.stdout / sys.stderr 置为 None。
-# 这会在注音阶段引发一个隐蔽崩溃：
-#   yomikata 导入时用 rich 的 RichHandler 做日志，而 RichHandler 默认复用
-#   rich 的**全局 Console**（rich/logging.py:98 -> get_console()）。
-#   Console.file 在取不到 stdout/stderr 时返回 NULL_FILE，
-#   该值会被 Console 缓存（rich/console.py:758-761 只解析一次）。
-#   之后 torch_bootstrap._note() 会 `print(..., file=sys.stderr)`，
-#   使 sys.stderr 从 None 变为有效对象；此时 logging.Handler.handleError 的
-#   守卫 `raiseExceptions and sys.stderr` 成立，而 rich 的 NullFile 分支
-#   （rich/logging.py:179-183）会**无条件**调用 handleError(record)。
-#   但那里并没有活动异常，sys.exc_info() 返回 (None, None, None)，
-#   logging/__init__.py:1086 的 `tb.tb_frame` 于是抛
-#   AttributeError: 'NoneType' object has no attribute 'tb_frame'。
-#
-# 修法：在 import rich（间接由 yomikata 触发）**之前**就把两个流绑到可写文件，
-# 使全局 Console 构造时能取到真文件而非 NULL_FILE，从根源消除该分支。
-# 必须放在所有业务 import 之前。
+# 1) 若是通过命令行调用 --cli / --subs / --spatial-sep / --self-test，优先尝试
+#    AttachConsole(ATTACH_PARENT_PROCESS) 将标准输出附着回父终端，避免报错静默黑盒；
+# 2) 桌面双击启动或无父终端时，在 import rich（间接由 yomikata 触发）之前把标准流
+#    绑到 os.devnull，防止 RichHandler 缓存 NULL_FILE 导致 handleError 崩溃。
 if getattr(sys, 'frozen', False):
+    _console_attached = False
+    if _IS_HEADLESS_INVOCATION and sys.platform == "win32":
+        try:
+            import ctypes as _ctypes
+            if _ctypes.windll.kernel32.AttachConsole(-1):
+                _console_attached = True
+        except Exception:
+            _console_attached = False
+    _fallback_target = "CONOUT$" if _console_attached else os.devnull
     for _name in ("stdout", "stderr"):
         if getattr(sys, _name, None) is None:
             try:
-                setattr(sys, _name, open(os.devnull, "w", encoding="utf-8",
+                setattr(sys, _name, open(_fallback_target, "w", encoding="utf-8",
                                          errors="replace"))
             except Exception:
-                pass
+                try:
+                    setattr(sys, _name, open(os.devnull, "w", encoding="utf-8",
+                                             errors="replace"))
+                except Exception:
+                    pass
 
 if sys.stdout is not None and hasattr(sys.stdout, "reconfigure"):
     try:
@@ -63,12 +67,42 @@ if SCRIPT_DIR not in sys.path:
 
 SETTINGS_FILE = os.path.join(EXE_DIR, "fa_asmr_settings.json")
 
-# --cli 模式在加载 tkinter / torch 之前直接转交无界面命令行入口，
-# 保证 --help / --dry-run / --json 秒级响应且不被 GUI 异常弹窗钩子拦截。
-if __name__ == "__main__" and "--cli" in sys.argv:
-    from fa_asmr_cli import main as _cli_main
-    _cli_argv = [a for a in sys.argv[1:] if a != "--cli"]
-    sys.exit(_cli_main(_cli_argv))
+def _load_tool_script(script_name: str):
+    """按 EXE_DIR/tools -> SCRIPT_DIR/tools 顺序动态加载 tools/ 下的独立辅助脚本。"""
+    import importlib.util
+
+    candidates = [
+        os.path.join(EXE_DIR, "tools", f"{script_name}.py"),
+        os.path.join(SCRIPT_DIR, "tools", f"{script_name}.py"),
+    ]
+    for path in candidates:
+        if os.path.isfile(path):
+            spec = importlib.util.spec_from_file_location(f"fa_asmr_tool_{script_name}", path)
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                return mod
+    raise FileNotFoundError(f"未找到辅助工具脚本: tools/{script_name}.py (搜索路径: {candidates})")
+
+
+def _dispatch_headless_subcommand(argv: list[str]) -> Optional[int]:
+    """在加载 tkinter / torch 之前直接路由无界面子命令，确保秒级响应且不被弹窗钩子拦截。"""
+    if "--cli" in argv:
+        from fa_asmr_cli import main as _cli_main
+        return int(_cli_main([a for a in argv if a != "--cli"]))
+    if "--subs" in argv or "--compact-subs" in argv:
+        _cs = _load_tool_script("compact_subs")
+        return int(_cs.main([a for a in argv if a not in ("--subs", "--compact-subs")]))
+    if "--spatial-sep" in argv:
+        from fa_asmr_spatial_sep import main as _sep_main
+        return int(_sep_main([a for a in argv if a != "--spatial-sep"]))
+    return None
+
+
+if __name__ == "__main__":
+    _headless_rc = _dispatch_headless_subcommand(sys.argv[1:])
+    if _headless_rc is not None:
+        sys.exit(_headless_rc)
 
 
 def _fatal_error(title, detail):
@@ -123,7 +157,7 @@ def _thread_excepthook(args):
     _fatal_error("FA-ASMR 后台线程异常 / Background Thread Exception", _detail)
 
 
-if "--cli" not in sys.argv:
+if not _IS_HEADLESS_INVOCATION:
     sys.excepthook = _excepthook
     if hasattr(threading, "excepthook"):
         threading.excepthook = _thread_excepthook
@@ -304,6 +338,8 @@ def _run_self_test() -> int:
 
     def _align_engine():
         import torch
+        import fa_asmr.core.audio_io  # noqa: F401
+        import fa_asmr.text.syntax_break  # noqa: F401
         import fa_asmr.aligners.align as align
         import fa_asmr.aligners.multispeaker as align_multispeaker  # noqa: F401
         import fa_asmr.aligners.multiperspective as align_multiperspective  # noqa: F401
@@ -311,6 +347,7 @@ def _run_self_test() -> int:
         import fa_asmr.pipeline.ruby  # noqa: F401
         import fa_asmr.pipeline.pairing  # noqa: F401
         import fa_asmr.pipeline.subtitles  # noqa: F401
+        import fa_asmr.pipeline.audit  # noqa: F401
         import fa_asmr.ui.console as fa_asmr_ui  # noqa: F401
         import fa_asmr.ui.widgets  # noqa: F401
         import fa_asmr.ui.matrix  # noqa: F401
@@ -319,11 +356,14 @@ def _run_self_test() -> int:
         import fa_asmr.aligners.multispeaker_schedule  # noqa: F401
         import fa_asmr.aligners.multispeaker_post  # noqa: F401
         import fa_asmr.aligners.multipersp_acoustic  # noqa: F401
+        import fa_asmr.aligners.multipersp_dt  # noqa: F401
         import fa_asmr.aligners.multipersp_segments  # noqa: F401
         import fa_asmr.aligners.multipersp_pipeline  # noqa: F401
         import fa_asmr_cli  # noqa: F401
+        import fa_asmr_spatial_sep  # noqa: F401
+        _load_tool_script("compact_subs")
         dev = "cuda" if torch.cuda.is_available() else "cpu"
-        return f"align + multispeaker + multiperspective + pipeline + ui + cli 可导入，设备={dev}"
+        return f"align + multispeaker + multiperspective + audit + spatial_sep + compact_subs + ui + cli 可导入，设备={dev}"
 
     step("第三方依赖导入", _deps)
     step("MMS-FA 权重", _model_file)

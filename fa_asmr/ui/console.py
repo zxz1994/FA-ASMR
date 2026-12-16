@@ -5,7 +5,7 @@
 架构分层：
 - `fa_asmr/ui/widgets.py`：色板排版、High-DPI 等比缩放、自绘示波器/开关/进度条控件、规范指南弹窗
 - `fa_asmr/ui/matrix.py`：TaskMatrixController（多轨编排矩阵、未配对暂存坞、内部/外部拖拽、文件配对与右键菜单）
-- `fa_asmr_ui.py`：StudioConsoleUI 主控窗口壳（设置持久化、左侧参数导轨、终端日志抽屉、走带栏与批量调度）
+- `fa_asmr/ui/console.py`：StudioConsoleUI 主控窗口壳（设置持久化、左侧参数导轨、终端日志抽屉、走带栏与批量调度）
 """
 from __future__ import annotations
 
@@ -13,8 +13,9 @@ import json
 import os
 import queue
 import sys
+import threading
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 
 from fa_asmr.core.i18n import (
     I18N,
@@ -83,6 +84,7 @@ class StudioConsoleUI:
 
         self.ui_events: queue.Queue = queue.Queue()
         self.closing = False
+        self._cancel_event = threading.Event()
         self._startup_warnings: list[str] = []
         self._ui_log_sink = None
 
@@ -93,6 +95,7 @@ class StudioConsoleUI:
         self.end_extend_var = tk.StringVar(value="1.2")
         self.ono_gate_var = tk.BooleanVar(value=True)
         self.smart_resegment_var = tk.BooleanVar(value=True)
+        self.output_dir_var = tk.StringVar(value="")
         self.multi_order_var = tk.BooleanVar(value=False)
         self.multi_persp_var = tk.BooleanVar(value=False)
 
@@ -103,6 +106,7 @@ class StudioConsoleUI:
             (self.end_extend_var, "end_extend", str),
             (self.ono_gate_var, "ono_gate", lambda v: v in (True, "true", "True", 1, "1")),
             (self.smart_resegment_var, "smart_resegment", lambda v: v in (True, "true", "True", 1, "1")),
+            (self.output_dir_var, "output_dir", lambda v: str(v or "").strip()),
             (self.multi_order_var, "multi_order", lambda v: v in (True, "true", "True", 1, "1")),
             (self.multi_persp_var, "multi_persp", lambda v: v in (True, "true", "True", 1, "1")),
         ]
@@ -433,7 +437,35 @@ class StudioConsoleUI:
         )
         if not self.ctx.cuda_ok:
             self.dev_seg.set_disabled_keys(["cuda"])
-        self.dev_seg.pack(fill=tk.X, pady=(0, _s(4)))
+        self.dev_seg.pack(fill=tk.X, pady=(0, _s(10)))
+
+        # 自定义字幕输出目录（空 = 默认跟随源音频同级目录）
+        self.outdir_lbl = tk.Label(
+            rail_body, text=_etr("label_output_dir"), font=(FONT, 8), fg=TEXT_SEC, bg=BG_RAIL,
+        )
+        self.outdir_lbl.pack(anchor="w", pady=(0, _s(4)))
+        outdir_ctrl = tk.Frame(rail_body, bg=BG_APP, highlightbackground=BORDER, highlightthickness=1)
+        outdir_ctrl.pack(fill=tk.X, pady=(0, _s(4)))
+        self.outdir_val_lbl = tk.Label(
+            outdir_ctrl, text=_etr("output_dir_same"), font=(FONT, 8),
+            fg=TEXT_MUTED, bg=BG_APP, anchor="w", padx=_s(7), pady=_s(4), cursor="hand2",
+        )
+        self.outdir_val_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.outdir_val_lbl.bind("<Button-1>", lambda _e: self._pick_output_dir())
+        self.outdir_pick_btn = tk.Button(
+            outdir_ctrl, text="…", font=(MONO, 9, "bold"), fg=TEXT_SEC,
+            bg=BG_SLOT, activebackground=BG_SLOT_HOVER, activeforeground=TEXT_PRI,
+            relief=tk.FLAT, bd=0, width=3, cursor="hand2", command=self._pick_output_dir,
+        )
+        self.outdir_pick_btn.pack(side=tk.RIGHT, fill=tk.Y)
+        self.outdir_reset_btn = tk.Button(
+            outdir_ctrl, text="×", font=(MONO, 9, "bold"), fg=TEXT_MUTED,
+            bg=BG_APP, activebackground=BG_SLOT_HOVER, activeforeground=CRIMSON,
+            relief=tk.FLAT, bd=0, width=2, cursor="hand2", command=self._reset_output_dir,
+        )
+        self.outdir_reset_btn.pack(side=tk.RIGHT, fill=tk.Y)
+        ToolTip(self.outdir_reset_btn, _etr("tip_output_dir_reset"))
+        self._refresh_output_dir_display()
 
     def _build_center_stage(self) -> None:
         # 2.1 顶部工具栏
@@ -698,7 +730,7 @@ class StudioConsoleUI:
         self.add_btn.configure(command=self.matrix.browse_files)
         self.clear_btn.configure(command=self._clear_tasks)
         self.dock_pair_btn.configure(command=self.matrix.auto_assemble_from_tray)
-        self.start_btn.configure(command=self._run_all)
+        self.start_btn.configure(command=self._on_start_or_stop)
 
         self.root._fa_set_running = self._set_running
         self.root._fa_ui = self
@@ -846,6 +878,54 @@ class StudioConsoleUI:
         self.matrix.render_all_cards()
         self._save_settings()
 
+    def _pick_output_dir(self) -> None:
+        if self.ctx.is_running():
+            return
+        cur = self.output_dir_var.get().strip()
+        chosen = filedialog.askdirectory(
+            title=_etr("pick_output_dir_title"),
+            initialdir=cur if (cur and os.path.isdir(cur)) else None,
+            parent=self.root,
+        )
+        if chosen:
+            self.output_dir_var.set(os.path.abspath(chosen))
+            self._refresh_output_dir_display()
+            self._save_settings()
+
+    def _reset_output_dir(self) -> None:
+        if self.ctx.is_running():
+            return
+        if self.output_dir_var.get().strip():
+            self.output_dir_var.set("")
+            self._refresh_output_dir_display()
+            self._save_settings()
+
+    def _refresh_output_dir_display(self) -> None:
+        val = self.output_dir_var.get().strip()
+        if val:
+            self.outdir_val_lbl.configure(text=_truncate_filename(val, 22), fg=ACCENT_HOVER)
+        else:
+            self.outdir_val_lbl.configure(text=_etr("output_dir_same"), fg=TEXT_MUTED)
+
+    def _on_start_or_stop(self) -> None:
+        if self.ctx.is_running():
+            self._request_stop()
+        else:
+            self._run_all()
+
+    def _request_stop(self) -> None:
+        if not self.ctx.is_running() or self._cancel_event.is_set():
+            return
+        self._cancel_event.set()
+        self.start_btn.configure(
+            state=tk.DISABLED,
+            text=f"■  {_etr('btn_stopping')}",
+            bg=AMBER_DIM,
+            fg=AMBER,
+        )
+        self.update_status(_etr("status_stopping"))
+        self.append_log("⏹ 收到停止请求，正在于安全分块边界中止当前任务并释放显存…")
+
     def _refresh_all_i18n(self) -> None:
         self.root.title(tr("app_title"))
         self.scope_header.redraw()
@@ -863,6 +943,8 @@ class StudioConsoleUI:
         self.ono_lbl.configure(text=tr("check_ono_gate"))
         self.reseg_lbl.configure(text=tr("check_smart_resegment"))
         self.dev_lbl.configure(text=tr("label_device"))
+        self.outdir_lbl.configure(text=_etr("label_output_dir"))
+        self._refresh_output_dir_display()
         self.help_btn.configure(text=f"?  {tr('btn_show_guide')}")
 
         self.queue_title_lbl.configure(text=tr("queue_title"))
@@ -901,11 +983,14 @@ class StudioConsoleUI:
         self.btn_ext_minus.configure(state=state)
         self.btn_ext_plus.configure(state=state)
         self.ext_entry.configure(state=state)
+        self.outdir_pick_btn.configure(state=state)
+        self.outdir_reset_btn.configure(state=state)
         if running:
             self._set_led(ACCENT_HOVER)
             self.start_btn.configure(
-                state=tk.DISABLED, text=f"●  {tr('btn_running')}",
-                bg=ACCENT_DIM, fg=ACCENT_HOVER,
+                state=tk.NORMAL, text=f"■  {_etr('btn_stop')}",
+                bg=CRIMSON_DIM, fg=CRIMSON,
+                activebackground="#4A1724", activeforeground="#FDA4AF",
             )
         else:
             self.start_btn.configure(state=tk.NORMAL)
@@ -950,17 +1035,24 @@ class StudioConsoleUI:
                 ):
                     return
 
+        self._cancel_event.clear()
+        eff_output_dir = self.output_dir_var.get().strip() or None
         self._set_running(True)
         self._set_progress(0, tr("status_preparing", count=len(valid)))
-        self.append_log(f"\n[RUN] {tr(f'mode_{current}_title')} · {self.dev_var.get().upper()} · {len(valid)} track(s)")
+        out_hint = f" · 输出: {eff_output_dir}" if eff_output_dir else ""
+        self.append_log(f"\n[RUN] {tr(f'mode_{current}_title')} · {self.dev_var.get().upper()} · {len(valid)} track(s){out_hint}")
 
         def _worker():
             import traceback as _tb
             succeeded, failed = 0, 0
+            cancelled_run = False
             failed_details: list[str] = []
             total = len(valid)
             try:
                 for idx, item in enumerate(valid):
+                    if self._cancel_event.is_set():
+                        cancelled_run = True
+                        break
                     iid = item["iid"]
                     self._set_task_status(iid, "running")
                     self.append_log(f"[{idx + 1}/{total}] {item['name']}")
@@ -973,6 +1065,7 @@ class StudioConsoleUI:
                         )
 
                     _smart_reseg = bool(self.smart_resegment_var.get())
+                    task_summary: dict = {}
                     ok, _output, error = self.ctx.run_pipeline(
                         script_path=item["script"], audio_path=item["audio"],
                         lora_path=self.ctx.lora_path, log_callback=self.append_log, progress_callback=_pct,
@@ -984,31 +1077,71 @@ class StudioConsoleUI:
                         enable_ono_gate=bool(self.ono_gate_var.get()),
                         enable_multi_order=current in ("multi_speaker", "multi_persp"),
                         audio_path_b=item.get("audio_b") if current == "multi_persp" else None,
+                        output_dir=eff_output_dir,
+                        summary_out=task_summary,
+                        enable_audit=True,
+                        cancel_event=self._cancel_event,
                     )
+                    if error == "CANCELLED" or task_summary.get("cancelled") or self._cancel_event.is_set():
+                        self._set_task_status(iid, "cancelled")
+                        cancelled_run = True
+                        break
                     self._set_task_status(iid, "done" if ok else "failed")
                     if ok:
                         succeeded += 1
+                        audit_obj = task_summary.get("audit")
+                        if isinstance(audit_obj, dict):
+                            a_info = {
+                                "priority_count": int(audit_obj.get("priority_review_count", 0)),
+                                "suspect_count": int(audit_obj.get("suspect_clauses_count", 0)),
+                                "gap_count": int(audit_obj.get("unaligned_speech_gaps_count", 0)),
+                                "median_score": float(audit_obj.get("track_median_score", 0.0)),
+                            }
+                            self._post_ui(lambda i=iid, ai=a_info, od=eff_output_dir: self.matrix.set_task_audit(i, ai, od))
+                            pri_items = audit_obj.get("priority_review") or []
+                            if pri_items:
+                                preview_ts = []
+                                for it in pri_items[:5]:
+                                    st_t = it.get("start")
+                                    en_t = it.get("end")
+                                    rsn = it.get("reason") or it.get("kind") or "review"
+                                    if st_t is not None and en_t is not None:
+                                        preview_ts.append(f"{float(st_t):.1f}s-{float(en_t):.1f}s({rsn})")
+                                if preview_ts:
+                                    more = f" 等共 {len(pri_items)} 处" if len(pri_items) > 5 else ""
+                                    self.append_log("  ⚠ 建议抽查时间段: " + ", ".join(preview_ts) + more)
+                        elif eff_output_dir:
+                            self._post_ui(lambda i=iid, od=eff_output_dir: self.matrix.set_task_audit(i, None, od))
                     else:
                         failed += 1
                         err_text = error or tr("msg_unknown_error")
                         failed_details.append(f"• {item['name']}: {err_text}")
                         self.append_log(f"处理失败：{err_text}")
                         self._post_ui(self._ensure_console_open)
-                self._post_ui(lambda: self._set_led(EMERALD if failed == 0 else AMBER))
-                self._set_progress(100, tr("status_all_done", succeeded=succeeded, failed=failed))
-                self.append_log(f"✓ 批量任务完成：成功 {succeeded}，失败 {failed}")
-                if failed > 0:
-                    preview = "\n".join(failed_details[:6])
-                    if len(failed_details) > 6:
-                        preview += "\n" + tr("msg_tasks_failed_more", count=len(failed_details) - 6)
-                    self._post_ui(lambda p=preview, s=succeeded, f=failed: (
-                        self._ensure_console_open(),
-                        messagebox.showerror(
-                            tr("msg_tasks_failed_title"),
-                            tr("msg_tasks_failed_text", succeeded=s, failed=f, details=p),
-                            parent=self.root,
-                        ),
-                    ))
+                if cancelled_run:
+                    remaining = max(0, total - succeeded - failed)
+                    self._post_ui(lambda: self._set_led(AMBER))
+                    self._set_progress(
+                        (succeeded / max(1, total)) * 100.0,
+                        _etr("status_all_cancelled").format(succeeded=succeeded, remaining=remaining),
+                    )
+                    self.append_log(f"⏹ 批量队列已手动停止：已完成 {succeeded}，失败 {failed}，剩余 {remaining}")
+                else:
+                    self._post_ui(lambda: self._set_led(EMERALD if failed == 0 else AMBER))
+                    self._set_progress(100, tr("status_all_done", succeeded=succeeded, failed=failed))
+                    self.append_log(f"✓ 批量任务完成：成功 {succeeded}，失败 {failed}")
+                    if failed > 0:
+                        preview = "\n".join(failed_details[:6])
+                        if len(failed_details) > 6:
+                            preview += "\n" + tr("msg_tasks_failed_more", count=len(failed_details) - 6)
+                        self._post_ui(lambda p=preview, s=succeeded, f=failed: (
+                            self._ensure_console_open(),
+                            messagebox.showerror(
+                                tr("msg_tasks_failed_title"),
+                                tr("msg_tasks_failed_text", succeeded=s, failed=f, details=p),
+                                parent=self.root,
+                            ),
+                        ))
             except Exception as err:
                 failed += 1
                 tb_str = _tb.format_exc()
@@ -1031,6 +1164,7 @@ class StudioConsoleUI:
 
     def _on_close(self) -> None:
         self.closing = True
+        self._cancel_event.set()
         self.scope_header.stop()
         self.progress_gauge.stop()
         self._save_settings()

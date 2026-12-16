@@ -140,6 +140,7 @@ def _extract_clause_meta_from_alignment(
             "max_internal_gap": max_internal_gap,
             "internal_gap_info": internal_gap_info,
             "ruby_terms": ruby_terms,
+            "shared_overlap": cl_res[0].get("_shared_overlap") if cl_res else None,
         })
     return out
 
@@ -624,7 +625,7 @@ def _is_priority_suspect(entry: Dict[str, Any]) -> bool:
     sc = float(entry.get("mean_score", 0.0))
     if "skipped_semantic" in reasons:
         return True
-    if "isolated_speaker_jump" in reasons:
+    if "isolated_speaker_jump" in reasons or "shared_overlap_conflict" in reasons:
         return True
     if "internal_gap_stretch" in reasons or "cross_speaker_engulf" in reasons:
         return True
@@ -751,6 +752,8 @@ def _build_priority_review(
             item["engulf_info"] = s["engulf_info"]
         if s.get("overlap_info") is not None:
             item["overlap_info"] = s["overlap_info"]
+        if s.get("shared_overlap") is not None:
+            item["shared_overlap"] = s["shared_overlap"]
         if s.get("away_info") is not None:
             item["away_info"] = s["away_info"]
         non_empty, ci_map, aligned = _pick_pack(s.get("perspective"))
@@ -801,6 +804,8 @@ def _make_suspect_entry(
         entry["engulf_info"] = engulf_info
     if overlap_info is not None:
         entry["overlap_info"] = overlap_info
+    if m.get("shared_overlap") is not None:
+        entry["shared_overlap"] = m["shared_overlap"]
     entry["priority"] = "high" if _is_priority_suspect(entry) else "normal"
     return entry
 
@@ -1200,8 +1205,10 @@ def build_multiperspective_audit(
 
     da = diagnostics_a or {}
     db = diagnostics_b or {}
-    jumps_a = _detect_isolated_speaker_jumps([m for side, m in chosen if side == "A"])
-    jumps_b = _detect_isolated_speaker_jumps([m for side, m in chosen if side == "B"])
+    # 选得分高的一侧用于报审，判断邻距仍要看本轨的完整上下文。
+    # 双侧均有定位冲突的短句另行报审，不用它证明相邻台词的位置可靠。
+    jumps_a = _detect_isolated_speaker_jumps([m for m in metas_a if not m.get("shared_overlap")])
+    jumps_b = _detect_isolated_speaker_jumps([m for m in metas_b if not m.get("shared_overlap")])
     engulfs_a = _detect_cross_speaker_engulfs([m for side, m in chosen if side == "A"])
     engulfs_b = _detect_cross_speaker_engulfs([m for side, m in chosen if side == "B"])
     ov_a = _detect_solo_speaker_overlaps([m for side, m in chosen if side == "A"], da.get("stereo_wav_16k"))
@@ -1210,6 +1217,8 @@ def build_multiperspective_audit(
     suspects: List[Dict[str, Any]] = []
     for side, m in chosen:
         reasons = _evaluate_clause_reasons(m, eff_low_thr, short_low_thr)
+        if m.get("shared_overlap") is not None:
+            reasons.append("shared_overlap_conflict")
         jinfo = (jumps_a if side == "A" else (jumps_b if side == "B" else {})).get(int(m["clause_index"]))
         if jinfo is not None:
             reasons.append("isolated_speaker_jump")
@@ -1233,7 +1242,7 @@ def build_multiperspective_audit(
     suspects.sort(
         key=lambda x: (
             0 if "skipped_semantic" in x["reasons"] else (
-                1 if any(r in x["reasons"] for r in ("isolated_speaker_jump", "internal_gap_stretch", "cross_speaker_engulf", "solo_speaker_overlap")) else (
+                1 if any(r in x["reasons"] for r in ("isolated_speaker_jump", "internal_gap_stretch", "cross_speaker_engulf", "solo_speaker_overlap", "shared_overlap_conflict")) else (
                     2 if "away_borderline_audible" in x["reasons"] else 3
                 )
             ),
@@ -1380,7 +1389,14 @@ def export_audit_clips(
         dur_tot = dur_b if use_b else dur_a
         stem = stem_b if use_b else stem_a
 
-        a_st = round(max(0.0, float(win["start"]) - float(pad_sec)), 2)
+        # 冲突项保持原字幕时间，审听时也要能听到前方的候选发音。
+        members = win["items"]
+        start = float(win["start"])
+        for item in members:
+            alt = (item.get("shared_overlap") or {}).get("candidate_start")
+            if alt is not None and (max_window_sec is None or float(win["end"]) - alt <= max_window_sec):
+                start = min(start, alt)
+        a_st = round(max(0.0, start - float(pad_sec)), 2)
         a_en = round(min(dur_tot, float(win["end"]) + float(pad_sec)), 2)
         if a_en <= a_st + 0.05:
             return
@@ -1388,7 +1404,6 @@ def export_audit_clips(
         if wav_data.size == 0:
             return
 
-        members = win["items"]
         lines_hit = sorted({int(it["line"]) for it in members if it.get("line") is not None})
         spks_hit = sorted({str(it["speaker"]) for it in members if it.get("speaker")})
         line_tag = f"_L{lines_hit[0]}" if (kind == "suspect" and lines_hit) else ""

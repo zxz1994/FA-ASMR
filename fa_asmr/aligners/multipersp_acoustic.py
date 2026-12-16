@@ -68,7 +68,8 @@ def _norm_spk(raw_sp: Any) -> str:
 def _load_audio_16k_once(audio_file_path: str | Path) -> Tuple[torch.Tensor, np.ndarray]:
     """Load and resample audio once into 16kHz tensor (for MMS-FA) and (2, N) float32 numpy (for STFT)."""
     try:
-        wav, sr = torchaudio.load(str(audio_file_path))
+        from fa_asmr.core.audio_io import load_audio_torch
+        wav, sr = load_audio_torch(audio_file_path)
         if wav.numel() == 0 or wav.shape[-1] == 0:
             raise ValueError("音频波形为空（0 采样）")
         if wav.ndim == 1:
@@ -415,6 +416,123 @@ def _backtrack_ctc_bounds_nb(
         m_cur = pm
         t_cur -= 1
     return ch_min, ch_max
+
+
+def _waveform_matches(src: np.ndarray, dst: np.ndarray, st: float, en: float, dt: float) -> bool:
+    """用 16 kHz 原声核对候选时差。句首、中、尾须在同一耳道、同一采样偏移上吻合。"""
+    sr = 16000
+    start, stop = round(st * sr), round(en * sr)
+    offset, pad = round(dt * sr), round(FRAME_SEC * sr)
+    width = min(sr // 4, (stop - start) // 3)
+    if (width < sr // 8 or start < 0 or stop > src.shape[1]
+            or start + offset < pad or stop + offset + pad > dst.shape[1]):
+        return False
+    for x, y in zip(src, dst):
+        scores = []
+        for i in (start, (start + stop - width) // 2, stop - width):
+            a = x[i:i + width].astype(np.float64)
+            b = y[i + offset - pad:i + offset + width + pad].astype(np.float64)
+            a -= a.mean()
+            power = np.dot(a, a)
+            if power < width * 1e-7:
+                break
+            energy = np.cumsum(np.pad(b * b, (1, 0)))
+            norm = np.sqrt(power * np.maximum(energy[width:] - energy[:-width], width * 1e-9))
+            scores.append(np.correlate(b, a) / norm)
+        if len(scores) == 3:
+            corr = np.array(scores)
+            lag = int(corr.mean(axis=0).argmax())
+            peak = corr[:, lag]
+            if not (peak.min() >= .18 and peak.mean() >= .35 and np.all(peak >= .85 * corr.max(axis=1))):
+                continue
+            # 句尾窗前半相同、后半已被剪走时，整窗相关性仍可能偏高。
+            tail = sr // 8
+            end = stop + offset + lag - pad
+            u = x[stop-tail:stop].astype(np.float64)
+            v = y[end-tail:end].astype(np.float64)
+            u -= u.mean()
+            v -= v.mean()
+            if np.dot(u, v) > .20 * np.sqrt(np.dot(u, u) * np.dot(v, v) + 1e-12):
+                return True
+    return False
+
+
+def _held_vowel_span(
+    wav: np.ndarray, emission: np.ndarray, vowel_id: int, st: float, en: float,
+) -> Optional[Tuple[float, float]]:
+    """短拖音常只在中段有 CTC 峰。要求持续的元音证据，并回溯到最近的静音边缘。"""
+    frame = round(16000 * FRAME_SEC)
+    start, stop = round(st / FRAME_SEC), round(en / FRAME_SEC)
+    lo, hi = max(0, start - 35), min(len(emission), wav.shape[1] // frame, stop + 45)
+    if start <= lo or stop <= start or stop >= hi:
+        return None
+    power = np.mean(wav[:, lo*frame:hi*frame].reshape(len(wav), -1, frame) ** 2, axis=(0, 2))
+    level = float(np.median(power[start-lo:stop-lo]))
+    if level < 1e-6:
+        return None
+    quiet = power[:start-lo] < level * .01
+    edges = np.flatnonzero(quiet[:-2] & quiet[1:-1] & quiet[2:])
+    if not len(edges):
+        return None
+    onset = lo + int(edges[-1]) + 3
+    scores = emission[onset:hi, vowel_id]
+    borders = np.flatnonzero(np.diff(np.r_[False, scores >= -6., False]))
+    runs = [(a, b) for a, b in zip(borders[::2], borders[1::2]) if b - a >= 15]
+    if len(runs) != 1:
+        return None
+    a, b = runs[0]
+    if (a > 16 or onset + a > stop + 2 or onset + b < start or onset + b >= hi
+            or scores[a:b].max() < -4.6 or b < 22):
+        return None
+    return onset * FRAME_SEC, (onset + int(b)) * FRAME_SEC
+
+
+def _stereo_phone_path(
+    channels: Sequence[np.ndarray], ids: Sequence[int], start: float, end: float,
+) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """在叠声里寻找同一耳道上连续、唯一的音素峰。返回各音素的秒数和原始分数。
+
+    另一人的发音会压低两峰之间的 blank 分数，因此只对有序峰打分，并限制相邻
+    音素间隔。仅供已确认的双视角两句冲突使用，不能用来给普通台词全轨搜音。
+    """
+    if len(channels) != 3 or not 5 <= len(ids) <= 12 or not 0 < end - start <= 45.0:
+        return None
+    lo = max(0, int(np.ceil(start / FRAME_SEC)))
+    hi = min(int(end / FRAME_SEC), len(channels[1]), len(channels[2]))
+    if hi - lo < len(ids):
+        return None
+    # 允许拖音，但不能把距离很远的零散峰拼成一句。
+    step_min, step_max = round(.04 / FRAME_SEC), round(.46 / FRAME_SEC)
+    phones = np.arange(len(ids))
+    matches = []
+    for ear, other in ((1, 2), (2, 1)):
+        raw = channels[ear][lo:hi, ids]
+        contrast = raw - channels[other][lo:hi, ids]
+        scores = raw + .2 * np.clip(contrast, -3., 3.)
+        scores[~np.isfinite(scores) | (raw < -4.8)] = -np.inf
+        dp = scores[:, 0]
+        back = []
+        for col in scores.T[1:]:
+            prev = np.lib.stride_tricks.sliding_window_view(
+                np.pad(dp, (step_max, 0), constant_values=-np.inf), step_max - step_min + 1
+            )[:len(dp)]
+            back.append(np.arange(len(dp)) - step_max + prev.argmax(axis=1))
+            dp = prev.max(axis=1) + col
+        for last in np.flatnonzero(np.isfinite(dp)):
+            path = [last]
+            for parent in reversed(back):
+                path.append(parent[path[-1]])
+            frames = np.array(path[::-1])
+            peaks = raw[frames, phones]
+            if (peaks.mean() < -2.6 or np.count_nonzero(peaks < -3.5) > 1
+                    or np.count_nonzero(contrast[frames, phones] >= 2.) * 2 < len(ids)):
+                continue
+            times = (frames + lo) * FRAME_SEC
+            matches.append((times, peaks))
+    # 同一发音可有多个相邻的收尾帧，出现两个不同的读法位置则放弃。
+    if not matches or np.max(np.ptp([t for t, _ in matches], axis=0)) > .20:
+        return None
+    return max(matches, key=lambda hit: hit[1].mean())
 
 
 def slice_ctc_verify_clause(

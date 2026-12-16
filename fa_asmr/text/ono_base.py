@@ -235,6 +235,12 @@ def is_ono(text: str) -> bool:
     if _is_cons_tail(text):
         return True
     hira_raw = "".join(_K2H.get(c, c) for c in text)
+    # 吞咽声只收带促音的独立形式，不把「こく」加入可拼接词干。
+    if hira_raw == "こくっ":
+        return True
+    # 「ぇほっ」是咳声。保留促音约束，避免把「えほん」拆成拟声词干和鼻音。
+    if re.fullmatch(r"(?:[ぇえけげ]ほっ+)+", hira_raw):
+        return True
     n = _norm(text)
     # R5 ん 起首 / R6 促音起首：剥离前导喘息后验证剩余内容，严禁一刀切秒杀 っまって / っだめ / んいたい / んうそ 等实词；
     # 若剩余部分本身命中黑名单（如 んうん / んいい / んえっ / っうん / っいい），直接拦截，防止落入 _seg 被拆成单字放行。

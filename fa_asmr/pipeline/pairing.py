@@ -314,6 +314,17 @@ _PERSP_PATTERNS = [
 ]
 
 
+_ALT_MIX_RE = re.compile(
+    r"(?:集中|专注收听|專注收聽|单人|單人|ソロ)(?:版|バージョン|ver\.?)+[)】\]]?$", re.I
+)
+_TRACK_PREFIX_RE = re.compile(r"^(?:(?:track|音[轨軌]|トラック)\s*)?(\d+)(?=$|[\s._「【-])", re.I)
+
+
+def _track_number(stem: str) -> int | None:
+    match = _TRACK_PREFIX_RE.match(stem)
+    return int(match.group(1)) if match else None
+
+
 def _extract_perspective_tag(stem):
     """从音频文件名中识别是否带有视角 A / B 或日文「視点」标记。返回 (base_key, side_tag, desc)
 
@@ -326,12 +337,23 @@ def _extract_perspective_tag(stem):
     s = stem.replace("\u2017", "_").replace("\uff3f", "_")
     s = unicodedata.normalize("NFKC", s)
 
+    # 另混版本不能充当第二视角，也不能在模糊匹配去括号时丢失版本信息。
+    if _ALT_MIX_RE.search(s):
+        return stem, None, "alternate_mix"
+
+    bracket = re.match(r"^(.*?)[(【\[]([^()【】\[\]]+?)(?:視点|視點|视点|视角|視角)[)】\]]$", s)
+    if bracket:
+        base = bracket.group(1).rstrip("_- ")
+        # track1-1「标题」【主角视角】 / track1-2「标题」【同伴视角】
+        base = re.sub(r"^(track\s*\d+)-[12](?=「)", r"\1", base, flags=re.I)
+        return base, bracket.group(2).removesuffix("的"), "perspective"
+
     # 1. 匹配常见的日文视点后缀（贪婪匹配 base，提取最后一个连接符后面的视点名）
-    m_persp = re.match(r"^(.*)[\-_\s]+(.*?)(?:視点|视点|视角)(?:[_\s]*(?:集中)?Ver)?$", s, re.IGNORECASE)
+    m_persp = re.match(r"^(.*)[\-_\s]+(.*?)(?:視点|視點|视点|视角|視角)(?:[_\s]*Ver)?$", s, re.IGNORECASE)
     if m_persp:
         base = m_persp.group(1).strip(" \t\r\n_")
         tag = m_persp.group(2).strip(" \t\r\n_")
-        return base, tag or "persp", "perspective"
+        return base, tag.removesuffix("的") or "persp", "perspective"
 
     # 2. 匹配英文字母 A/B/1/2
     m2 = re.match(r"^(.*)[\-_\s]+(?:perspective|cam|视角)?([ABab12])(?:[_\-\s](.*))?$", s, re.IGNORECASE)
@@ -349,7 +371,7 @@ def _extract_perspective_tag(stem):
     m_num = re.match(r"^(\d+)(?:[_\s\-\.](.*))?$", stem)
     if m_num:
         return m_num.group(1), None, m_num.group(2) or ""
-    return stem, None, ""
+    return s, None, ""
 
 
 def _clean_stem_for_matching(name: str) -> str:
@@ -389,93 +411,82 @@ def auto_pair_files(file_paths, mode="single"):
         for aud in audio_files:
             stem = os.path.splitext(os.path.basename(aud))[0]
             base, side, desc = _extract_perspective_tag(stem)
-            aud_by_base.setdefault(base, []).append((aud, side, stem))
+            folder = unicodedata.normalize("NFKC", os.path.basename(os.path.dirname(aud)))
+            if desc != "alternate_mix" and not _ALT_MIX_RE.fullmatch(folder):
+                aud_by_base.setdefault(base, []).append((aud, side))
 
-        txt_by_base = {}
+        # 先分组再匹配台本。重复视角、多于两路均留给清单显式指定，不能再走模糊兜底。
+        def side_order(item):
+            path, side = item
+            primary = side in ("A", "1") or any(k in (side or "") for k in ("主人公", "主角", "第一"))
+            return (not primary, side or "", path)
+
+        groups = {}
+        for base, group in aud_by_base.items():
+            tags = {side for _, side in group if side}
+            if len(group) == 1 or (len(group) == 2 and len(tags) == 2):
+                groups[base] = sorted(group, key=side_order)
+
+        def add_pair(txt, base, confidence):
+            group = groups.pop(base)
+            pairs.append({
+                "name": os.path.splitext(os.path.basename(txt))[0],
+                "script": txt,
+                "audio": group[0][0],
+                "audio_b": group[1][0] if len(group) == 2 else None,
+                "confidence": confidence,
+                "speaker_marks": [],
+            })
+
+        # 精确匹配优先，所有同基名歧义都保留为未配对。
+        rem_txts = list(txt_files)
+        fuzzy = []
+        scripts_by_base = {}
         for txt in txt_files:
             stem = os.path.splitext(os.path.basename(txt))[0]
-            base, side, desc = _extract_perspective_tag(stem)
-            txt_by_base.setdefault(base, []).append(txt)
-            if stem != base:
-                txt_by_base.setdefault(stem, []).append(txt)
+            base, _, desc = _extract_perspective_tag(stem)
+            if desc == "alternate_mix":
+                continue
+            # 01_甲 和 01_乙 有各自的双轨时，完整标题优先于数字前缀。
+            title = unicodedata.normalize("NFKC", stem.replace("\u2017", "_"))
+            if title in aud_by_base:
+                base = title
+            scripts_by_base.setdefault(base, []).append(txt)
 
-        used_txts = set()
-        used_auds = set()
-        all_bases = sorted(set(aud_by_base.keys()) | set(txt_by_base.keys()))
-        for base in all_bases:
-            aud_list = [item for item in aud_by_base.get(base, []) if item[0] not in used_auds]
-            txts = [t for t in txt_by_base.get(base, []) if t not in used_txts]
-            script_file = txts[0] if txts else None
+        for base, scripts in scripts_by_base.items():
+            if len(scripts) > 1:
+                groups.pop(base, None)
+                continue
+            txt = scripts[0]
+            if base in groups:
+                add_pair(txt, base, 100)
+                rem_txts.remove(txt)
+            elif base not in aud_by_base:
+                fuzzy.append((txt, _clean_stem_for_matching(base)))
 
-            if script_file and aud_list:
-                aud_a, aud_b = None, None
-                sides = {item[1]: item[0] for item in aud_list if item[1]}
-                if "A" in sides and "B" in sides:
-                    aud_a, aud_b = sides["A"], sides["B"]
-                elif "1" in sides and "2" in sides:
-                    aud_a, aud_b = sides["1"], sides["2"]
-                elif len(aud_list) >= 2:
-                    p1_kw = ("主人公", "主角", "男", "彼", "第一", "1", "a")
-                    first_idx = 0
-                    for idx, (aud_f, side_tag, _) in enumerate(aud_list):
-                        if side_tag and any(k in str(side_tag).lower() for k in p1_kw):
-                            first_idx = idx
-                            break
-                    aud_a = aud_list[first_idx][0]
-                    other_auds = [aud_list[i][0] for i in range(len(aud_list)) if i != first_idx]
-                    aud_b = other_auds[0] if other_auds else None
-                elif len(aud_list) == 1:
-                    aud_a = aud_list[0][0]
-
-                pairs.append({
-                    "name": os.path.splitext(os.path.basename(script_file))[0],
-                    "script": script_file,
-                    "audio": aud_a,
-                    "audio_b": aud_b,
-                    "confidence": 100,
-                    "speaker_marks": [],
-                })
-                used_txts.add(script_file)
-                if aud_a:
-                    used_auds.add(aud_a)
-                if aud_b:
-                    used_auds.add(aud_b)
-
-        paired_auds = {p["audio"] for p in pairs if p.get("audio")} | {p["audio_b"] for p in pairs if p.get("audio_b")}
-        paired_txts = {p["script"] for p in pairs if p.get("script")}
-        rem_auds = [a for a in audio_files if a not in paired_auds]
-        rem_txts = [t for t in txt_files if t not in paired_txts]
-
-        # 对剩余未配对项尝试双视角模糊匹配
-        if rem_txts and rem_auds:
-            for txt in list(rem_txts):
-                t_stem = os.path.splitext(os.path.basename(txt))[0]
-                t_clean = _clean_stem_for_matching(t_stem)
-                scores = []
-                for aud in rem_auds:
-                    a_stem = os.path.splitext(os.path.basename(aud))[0]
-                    a_clean = _clean_stem_for_matching(a_stem)
-                    score = difflib.SequenceMatcher(None, t_clean, a_clean).ratio()
-                    scores.append((score, aud))
-                scores.sort(key=lambda x: x[0], reverse=True)
-                if scores and scores[0][0] >= 0.40:
-                    best_aud = scores[0][1]
-                    best_score = scores[0][0]
-                    second_aud = None
-                    if len(scores) >= 2 and scores[1][0] >= 0.40:
-                        second_aud = scores[1][1]
-                    pairs.append({
-                        "name": t_stem,
-                        "script": txt,
-                        "audio": best_aud,
-                        "audio_b": second_aud,
-                        "confidence": int(best_score * 100),
-                        "speaker_marks": [],
-                    })
+        for txt, clean in fuzzy:
+            number = _track_number(clean)
+            if number is not None and _TRACK_PREFIX_RE.fullmatch(clean):
+                # track2.txt 对应「音轨2『长标题』」，同号有多个标题则不猜。
+                candidates = [base for base in aud_by_base if _track_number(base) == number]
+                if len(candidates) == 1 and candidates[0] in groups:
+                    add_pair(txt, candidates[0], 95)
                     rem_txts.remove(txt)
-                    rem_auds.remove(best_aud)
-                    if second_aud:
-                        rem_auds.remove(second_aud)
+                continue
+            scores = sorted(
+                ((difflib.SequenceMatcher(None, clean, _clean_stem_for_matching(base)).ratio(), base)
+                 for base in groups if number is None or _track_number(base) in (None, number)), reverse=True,
+            )
+            if not scores or scores[0][0] < 0.40:
+                continue
+            if len(scores) > 1 and scores[0][0] == scores[1][0]:
+                continue
+            score, base = scores[0]
+            add_pair(txt, base, min(99, int(score * 100)))
+            rem_txts.remove(txt)
+
+        used = {p[key] for p in pairs for key in ("audio", "audio_b")}
+        rem_auds = [a for a in audio_files if a not in used]
 
         for aud in rem_auds:
             unmatched.append({"type": "缺台本", "file": aud, "name": os.path.splitext(os.path.basename(aud))[0]})

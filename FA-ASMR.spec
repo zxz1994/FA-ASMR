@@ -49,6 +49,7 @@ EMBEDDED_TORCH = "@EMBEDDED_TORCH@"
 datas = [
     (_abs('assets'), 'assets'),
     (_abs('furigana'), 'furigana'),
+    (_abs('tools'), 'tools'),
     # lora/ 打进 _internal/lora/：align.py 的 DEFAULT_LORA_PATH 以 __file__ 定位
     # （frozen 下即 _internal/），因此必须位于 _internal 内，而非 exe 同级。
     (_abs('lora'), 'lora'),
@@ -83,7 +84,7 @@ hiddenimports = [
     'soundfile', 'jaconv',
     'fa_asmr',
     'fa_asmr.core', 'fa_asmr.core.np_compat', 'fa_asmr.core.torch_bootstrap',
-    'fa_asmr.core.advanced_config', 'fa_asmr.core.i18n',
+    'fa_asmr.core.advanced_config', 'fa_asmr.core.i18n', 'fa_asmr.core.audio_io',
     'fa_asmr.text', 'fa_asmr.text.clause', 'fa_asmr.text.ono_block_corpus',
     'fa_asmr.text.ono_base', 'fa_asmr.text.ono_filter', 'fa_asmr.text.syntax_break',
     'fa_asmr.text.resegment',
@@ -94,6 +95,8 @@ hiddenimports = [
     'fa_asmr.aligners.multispeaker',
     'fa_asmr.aligners.multispeaker_decoder', 'fa_asmr.aligners.multispeaker_acoustic',
     'fa_asmr.aligners.multispeaker_schedule', 'fa_asmr.aligners.multispeaker_post',
+    'fa_asmr.aligners.speaker_ownership',
+    'fa_asmr.aligners.multipersp_ownership',
     'fa_asmr.aligners.multiperspective',
     'fa_asmr.aligners.multipersp_acoustic', 'fa_asmr.aligners.multipersp_dt',
     'fa_asmr.aligners.multipersp_segments', 'fa_asmr.aligners.multipersp_pipeline',

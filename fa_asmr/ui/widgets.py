@@ -94,6 +94,21 @@ _EXTRA_I18N = {
     "cuda_badge": {"zh": "CUDA FP16", "ja": "CUDA FP16", "en": "CUDA FP16"},
     "cpu_badge": {"zh": "CPU MODE", "ja": "CPU MODE", "en": "CPU MODE"},
     "dnd_hint": {"zh": "支持拖拽导入与槽位互换", "ja": "D&D・スロット入替対応", "en": "Drag & Drop · Slot Swap"},
+    "btn_stop": {"zh": "停止队列", "ja": "停止", "en": "Stop"},
+    "btn_stopping": {"zh": "正在停止…", "ja": "停止中…", "en": "Stopping…"},
+    "status_cancelled": {"zh": "已取消", "ja": "キャンセル", "en": "Cancelled"},
+    "status_stopping": {"zh": "正在停止当前任务…", "ja": "現在のタスクを停止中…", "en": "Stopping current task…"},
+    "status_all_cancelled": {
+        "zh": "队列已停止（已完成 {succeeded}，未完成 {remaining}）",
+        "ja": "停止しました（完了 {succeeded} / 未完了 {remaining}）",
+        "en": "Stopped ({succeeded} done, {remaining} remaining)",
+    },
+    "label_output_dir": {"zh": "输出目录", "ja": "出力フォルダ", "en": "Output Folder"},
+    "output_dir_same": {"zh": "跟随源音频目录", "ja": "音声と同じフォルダ", "en": "Same as audio"},
+    "pick_output_dir_title": {"zh": "选择字幕输出目录", "ja": "字幕の出力先フォルダを選択", "en": "Select Subtitle Output Folder"},
+    "tip_output_dir_reset": {"zh": "恢复为源音频同级目录", "ja": "音声と同じフォルダに戻す", "en": "Reset to audio folder"},
+    "audit_ok": {"zh": "✓ 体检良好", "ja": "✓ 良好", "en": "✓ Clean"},
+    "audit_warn": {"zh": "⚠ 复核 {count}", "ja": "⚠ 要確認 {count}", "en": "⚠ Check {count}"},
 }
 
 

@@ -8,12 +8,17 @@ import numpy as np
 import torch
 
 import fa_asmr.aligners.align as align
+from .speaker_ownership import resolve_competition
 from fa_asmr.aligners.align_acoustic import (
     FRAME_SEC,
     build_next_stable_silence_end,
     compute_track_noise_floor,
 )
-from fa_asmr.aligners.align_utils import _format_time
+from fa_asmr.aligners.align_utils import (
+    _PUNCT_RE,
+    _format_time,
+    find_subclause_ii_folds,
+)
 from fa_asmr.aligners.multispeaker_acoustic import (
     _AudioSoloChecker,
     _SpeakerVoiceprintJudge,
@@ -27,6 +32,168 @@ from fa_asmr.aligners.multispeaker_acoustic import (
     extract_acoustic_context,
 )
 from fa_asmr.pipeline.subtitles import _parse_lrc_ts_sec
+
+def _score_clause_phoneme_lr_diff(
+    raw_toks: Sequence[str],
+    cl_res: Sequence[Dict[str, Any]],
+    em_L_np: np.ndarray,
+    em_R_np: np.ndarray,
+    tok_dict: Dict[str, int],
+    blank_id: int = 0,
+    ignored_classes: Iterable[int] = (),
+    peak_pad_frames: int = 1,
+) -> Dict[str, Any]:
+    """按原始左右耳发射矩阵计算子句的音素级声道差 (em_L - em_R，正值偏左，负值偏右)。
+
+    优先使用解码阶段保留的真实命中音素帧范围 ``_phone_spans``，先在每个发音单元内聚合、
+    再在子句内按有效单元取均值，避免长拼写天然获得更大权重；若单元在解码后发生平移或外部
+    构造结果缺失 ``_phone_spans``，则按当前时间窗口重新计算。返回含证据计数与覆盖率的字典，
+    以便区分“双耳相当 (diff==0, has_evidence=True)”与“缺乏有效证据 (has_evidence=False)”。
+    """
+    empty_info: Dict[str, Any] = {
+        "diff": 0.0,
+        "mean_l": -10.0,
+        "mean_r": -10.0,
+        "has_evidence": False,
+        "valid_units": 0,
+        "total_units": 0,
+        "valid_phonemes": 0,
+        "coverage": 0.0,
+    }
+    if not cl_res or not raw_toks:
+        return empty_info
+    if em_L_np.ndim != 2 or em_R_np.ndim != 2 or em_L_np.shape != em_R_np.shape:
+        return empty_info
+    total_frames, n_classes = int(em_L_np.shape[0]), int(em_L_np.shape[1])
+    if total_frames <= 0 or n_classes <= 0:
+        return empty_info
+
+    ignored = {int(c) for c in ignored_classes}
+    raw_list = [str(t) for t in raw_toks]
+    ii_folds = find_subclause_ii_folds(raw_list)
+    first_to_second = {f_i: s_i for f_i, s_i in ii_folds}
+    folded_second = {s_i for _, s_i in ii_folds}
+
+    diffs_unit: List[float] = []
+    l_unit: List[float] = []
+    r_unit: List[float] = []
+    total_units = 0
+    valid_phonemes = 0
+
+    for j, (r_tok, t_str) in enumerate(zip(cl_res, raw_list)):
+        if r_tok.get("skipped") or r_tok.get("original_start") is None or r_tok.get("original_end") is None:
+            continue
+
+        cur_st = float(r_tok["original_start"])
+        cur_en = float(r_tok["original_end"])
+        if not (np.isfinite(cur_st) and np.isfinite(cur_en)):
+            continue
+
+        cleaned = _PUNCT_RE.sub("", t_str)
+        ch_ids = [
+            int(tok_dict[ch])
+            for ch in cleaned
+            if ch in tok_dict and int(tok_dict[ch]) != blank_id and int(tok_dict[ch]) not in ignored
+        ]
+        if ch_ids and j not in folded_second:
+            total_units += 1
+
+        unit_spans: List[Tuple[int, int, int]] = []
+        use_fallback = True
+        if "_phone_spans" in r_tok:
+            raw_spans = r_tok.get("_phone_spans")
+            if not raw_spans:
+                # 解码器明确标记无命中/被折叠/标点/OOV/促音，绝不回退错取帧
+                use_fallback = False
+            else:
+                ref = r_tok.get("_phone_spans_ref")
+                if ref is None:
+                    unit_spans = [(int(tid), int(ps), int(pe)) for tid, ps, pe in raw_spans]
+                    use_fallback = False
+                else:
+                    ref_st, ref_en = float(ref[0]), float(ref[1])
+                    if abs(cur_st - ref_st) <= 1e-3 and abs(cur_en - ref_en) <= 1e-3:
+                        unit_spans = [(int(tid), int(ps), int(pe)) for tid, ps, pe in raw_spans]
+                        use_fallback = False
+                    elif abs((cur_en - cur_st) - (ref_en - ref_st)) <= 0.025:
+                        shift_f = int(round((cur_st - ref_st) / FRAME_SEC))
+                        unit_spans = [
+                            (int(tid), int(ps) + shift_f, int(pe) + shift_f)
+                            for tid, ps, pe in raw_spans
+                        ]
+                        use_fallback = False
+
+        if use_fallback:
+            if j in folded_second or not ch_ids:
+                continue
+            eff_en = cur_en
+            if j in first_to_second:
+                j2 = first_to_second[j]
+                if j2 < len(cl_res):
+                    r2 = cl_res[j2]
+                    if not r2.get("skipped") and r2.get("original_end") is not None:
+                        eff_en = max(eff_en, float(r2["original_end"]))
+            if eff_en <= cur_st or eff_en <= 0.0 or cur_st >= total_frames * FRAME_SEC:
+                continue
+            st_f = max(0, min(total_frames - 1, int(round(cur_st / FRAME_SEC))))
+            en_f = max(st_f + 1, min(total_frames, int(round(eff_en / FRAME_SEC))))
+            if len(ch_ids) == 1:
+                unit_spans = [(ch_ids[0], st_f, en_f)]
+            else:
+                bounds = np.linspace(st_f, en_f, len(ch_ids) + 1)
+                for idx_ch, cid in enumerate(ch_ids):
+                    sub_s = max(st_f, min(en_f - 1, int(np.floor(bounds[idx_ch]))))
+                    sub_e = max(sub_s + 1, min(en_f, int(np.ceil(bounds[idx_ch + 1]))))
+                    unit_spans.append((cid, sub_s, sub_e))
+
+        unit_diffs: List[float] = []
+        unit_ls: List[float] = []
+        unit_rs: List[float] = []
+        pad_f = max(0, int(peak_pad_frames))
+        for tid, p_st, p_en in unit_spans:
+            if tid < 0 or tid >= n_classes or tid == blank_id or tid in ignored:
+                continue
+            raw_f0 = max(0, min(total_frames, int(p_st)))
+            raw_f1 = max(0, min(total_frames, int(p_en)))
+            if raw_f1 <= raw_f0:
+                continue
+            f0 = max(0, raw_f0 - pad_f)
+            f1 = min(total_frames, raw_f1 + pad_f)
+            if pad_f > 0:
+                sc_l = float(np.max(em_L_np[f0:f1, tid]))
+                sc_r = float(np.max(em_R_np[f0:f1, tid]))
+            else:
+                sc_l = float(np.mean(em_L_np[raw_f0:raw_f1, tid]))
+                sc_r = float(np.mean(em_R_np[raw_f0:raw_f1, tid]))
+            if np.isfinite(sc_l) and np.isfinite(sc_r):
+                unit_diffs.append(sc_l - sc_r)
+                unit_ls.append(sc_l)
+                unit_rs.append(sc_r)
+
+        if unit_diffs:
+            diffs_unit.append(float(np.mean(unit_diffs)))
+            l_unit.append(float(np.mean(unit_ls)))
+            r_unit.append(float(np.mean(unit_rs)))
+            valid_phonemes += len(unit_diffs)
+
+    valid_units = len(diffs_unit)
+    diff_val = float(np.mean(diffs_unit)) if valid_units > 0 else 0.0
+    mean_l = float(np.mean(l_unit)) if valid_units > 0 else -10.0
+    mean_r = float(np.mean(r_unit)) if valid_units > 0 else -10.0
+    if not np.isfinite(diff_val):
+        diff_val = 0.0
+    coverage = (valid_units / float(total_units)) if total_units > 0 else 0.0
+    return {
+        "diff": diff_val,
+        "mean_l": mean_l,
+        "mean_r": mean_r,
+        "has_evidence": valid_units > 0,
+        "valid_units": valid_units,
+        "total_units": total_units,
+        "valid_phonemes": valid_phonemes,
+        "coverage": coverage,
+    }
+
 
 def _build_claimed_acoustic_ctx(
     acoustic_ctx: Dict[str, Any],
@@ -1047,6 +1214,56 @@ def _refine_solo_collisions(
         log(f"  🛡 [单声源局部碰撞修复] 共修正 {repaired_total} 句误撞弱句")
 
 
+def _repair_split_line_heads(
+    chains: Dict[str, List[int]], results: Dict[str, Dict[int, List[Dict[str, Any]]]],
+    groups: Sequence[int], ono: Sequence[int], speakers: Sequence[Tuple[str, ...]],
+    evidence: Callable, decode: Callable,
+) -> None:
+    """仅在短句首误吸另一角色同耳发音、同一行后两句稳定在对耳时，核验近邻候选。"""
+    pending = []
+    for sp, chain in chains.items():
+        own = results[sp]
+        for pos, i in enumerate(chain[:-2]):
+            j, k = chain[pos+1:pos+3]
+            if (k >= len(groups) or groups[i] != groups[j] or groups[j] != groups[k]
+                    or (pos and groups[chain[pos-1]] == groups[i])
+                    or any(ono[c] or len(speakers[c]) != 1 for c in (i, j, k))
+                    or not 2 <= len(own.get(i, [])) <= 3):
+                continue
+            head, first, second = [_clause_summary(own.get(c, [])) for c in (i, j, k)]
+            if (any(x["skipped"] for x in (head, first, second))
+                    or first["st"] - head["en"] < 8. or not 0. <= second["st"] - first["en"] <= 3.
+                    or min(first["score"], second["score"]) < -2.5):
+                continue
+            old, a, b = [evidence(c, own[c]) for c in (i, j, k)]
+            if any(x.get("coverage", 0.) < 1. or x["valid_phonemes"] < 4 for x in (old, a, b)):
+                continue
+            sign = 1 if a["diff"] > 0. else -1
+            if min(sign * a["diff"], sign * b["diff"], -sign * old["diff"]) < 1.:
+                continue
+            # 不能仅因说话人换耳就搬动句首。原处还须存在同耳竞争者。
+            if not any(
+                min(head["en"], other["en"]) - max(head["st"], other["st"]) >= .1
+                and sign * evidence(ci, row)["diff"] <= -1.
+                for peer, items in results.items() if peer != sp
+                for ci, row in items.items() if not ono[ci] and len(speakers[ci]) == 1
+                if not (other := _clause_summary(row))["skipped"]
+            ):
+                continue
+            lo, hi = first["st"] - 3., first["st"] - .1
+            candidate = decode(i, lo, hi)
+            new = _clause_summary(candidate)
+            if (new["skipped"] or len(candidate) != len(own[i]) or new["dur"] < .15
+                    or new["st"] < lo or new["en"] > hi or new["score"] < -2.5):
+                continue
+            alt = evidence(i, candidate)
+            if (alt.get("coverage", 0.) == 1. and alt["valid_phonemes"] >= 4 and sign * alt["diff"] >= 1.
+                    and max(alt["mean_l"], alt["mean_r"]) >= max(old["mean_l"], old["mean_r"]) + 1.):
+                pending.append((sp, i, candidate))
+    for sp, i, candidate in pending:
+        results[sp][i] = candidate
+
+
 def align_multispeaker_or_reordered(
     audio_path: Any,
     alignment_tokens: List[List[str]],
@@ -1224,24 +1441,27 @@ def align_multispeaker_or_reordered(
             if valid_cls_all else np.zeros(total_frames_all, dtype=bool)
         )
 
+        _lr_eval_stats: Dict[int, Dict[str, Any]] = {}
+
+        def _clause_phoneme_lr_info(ci: int, cl_res: List[Dict[str, Any]]) -> Dict[str, Any]:
+            """返回目标音素在原始左右耳发射矩阵上的声道差与双耳均值。"""
+            if not cl_res or ci >= len(alignment_tokens):
+                return {"diff": 0.0, "mean_l": -10.0, "mean_r": -10.0, "has_evidence": False}
+            info = _score_clause_phoneme_lr_diff(
+                raw_toks=alignment_tokens[ci],
+                cl_res=cl_res,
+                em_L_np=em_L_np,
+                em_R_np=em_R_np,
+                tok_dict=tok_dict,
+                blank_id=blank_id,
+                ignored_classes=ignored_set,
+            )
+            _lr_eval_stats[ci] = info
+            return info
+
         def _clause_phoneme_lr_diff(ci: int, cl_res: List[Dict[str, Any]]) -> float:
             """用目标音素在左右声道的神经网络发射得分差 (em_L - em_R) 判定声道，完全不受舔耳物理分贝干扰。"""
-            if not cl_res or ci >= len(alignment_tokens):
-                return 0.0
-            raw_toks = alignment_tokens[ci]
-            diffs_tok: List[float] = []
-            for r_tok, t_str in zip(cl_res, raw_toks):
-                if r_tok.get("skipped") or r_tok.get("original_start") is None or r_tok.get("original_end") is None:
-                    continue
-                t_id = tok_dict.get(t_str)
-                if t_id is None:
-                    continue
-                st_f = max(0, min(total_frames_all - 1, int(round(float(r_tok["original_start"]) / FRAME_SEC))))
-                en_f = max(st_f + 1, min(total_frames_all, int(round(float(r_tok["original_end"]) / FRAME_SEC))))
-                sc_l = float(np.mean(em_L_np[st_f:en_f, t_id]))
-                sc_r = float(np.mean(em_R_np[st_f:en_f, t_id]))
-                diffs_tok.append(sc_l - sc_r)
-            return float(np.mean(diffs_tok)) if diffs_tok else 0.0
+            return float(_clause_phoneme_lr_info(ci, cl_res)["diff"])
 
         def _build_channel_claimed_emission(
             ear_bias: float,
@@ -1376,7 +1596,10 @@ def align_multispeaker_or_reordered(
                     if is_ono and inf["score"] <= -1.80:
                         continue
                     m_other = _clause_mass(inf)
-                    lr_diff = _clause_phoneme_lr_diff(ci, cl_res)
+                    lr_info = _clause_phoneme_lr_info(ci, cl_res)
+                    lr_diff = float(lr_info["diff"])
+                    lr_mean_l = float(lr_info.get("mean_l", -10.0))
+                    lr_mean_r = float(lr_info.get("mean_r", -10.0))
                     beaten_by_own = False
                     for ost, oen, m_own, lr_own in own_spans:
                         ov = min(inf["en"], oen) - max(inf["st"], ost)
@@ -1389,9 +1612,11 @@ def align_multispeaker_or_reordered(
                         continue
                     def _pen_for_solo(solo_flag: bool) -> Tuple[float, float]:
                         if solo_flag:
-                            if lr_diff > 0.55:
+                            # 单声源独白区：仅当副耳自身落入底噪 (<= -3.50，真单耳隔离/头影耳) 时才放开副耳免扣；
+                            # 若双耳均存在清晰独白人声串扰，则保持双耳抑制 (1.65, 1.65)，防止他方钻副耳空子偷声。
+                            if lr_diff > 0.55 and lr_mean_r <= -3.50:
                                 return 1.85, 0.0
-                            if lr_diff < -0.55:
+                            if lr_diff < -0.55 and lr_mean_l <= -3.50:
                                 return 0.0, 1.85
                             return 1.65, 1.65
                         # 真·多人同时叠声区间：仅轻度抑制单耳偏向，居中叠声完全不抹除音素发射（只抬高 filler 底线）
@@ -1448,10 +1673,38 @@ def align_multispeaker_or_reordered(
                 out_claims.extend(bridged)
             return out_claims
 
+        def decode_head(ci, lo, hi):
+            em, filler = _build_claimed_emission(coop_emission, acoustic_ctx, [], (lo, hi))
+            return _align_subset_clauses(
+                sub_indices=[ci], alignment_tokens=alignment_tokens, line_group=line_group,
+                ono_clause_flags=ono_clause_flags, enable_silence_snap=enable_silence_snap,
+                acoustic_ctx=acoustic_ctx, custom_emission_2d=em, enable_inter_line_filler=True,
+                enable_ono_skip=enable_ono_gate, filler_frame_logp=filler,
+                enable_word_skip=enable_word_skip, word_skip_token_penalty=word_skip_token_penalty,
+                clause_surfaces=clause_surfaces, clause_speakers=clause_speakers,
+            ).get(ci, [])
+
+        def raw_evidence(ci, row):
+            return _score_clause_phoneme_lr_diff(
+                alignment_tokens[ci], row, em_L_np, em_R_np, tok_dict, blank_id, ignored_set)
+
+        embeddings = {}
+        early_judge = _SpeakerVoiceprintJudge(
+            acoustic_ctx, spk_chains, per_spk_results, ono_clause_flags, _is_solo_cached,
+            log, clause_speakers, strict_solo=True, embedding_cache=embeddings,
+        )
+        def arbitrate(history):
+            return resolve_competition(
+                per_spk_results, clause_speakers, alignment_tokens, ono_clause_flags,
+                line_group, raw_evidence, decode_head, _is_solo_cached, early_judge, history,
+            )
+
+        initial = arbitrate([])
+        history = [per_spk_results.copy()]
         MAX_EXCLUSION_ROUNDS = 3
         prev_sig = None
         for rnd in range(MAX_EXCLUSION_ROUNDS):
-            for spk in sorted(active_speakers, key=_chain_mean_score):
+            for spk in sorted(active_speakers, key=lambda s: (_chain_mean_score(s), s)):
                 bias = ear_biases[spk]
                 claims = _claims_from_others(spk)
                 if abs(bias) <= 0.25 and not claims:
@@ -1481,8 +1734,9 @@ def align_multispeaker_or_reordered(
                     clause_speakers=clause_speakers,
                     log_callback=log_callback,
                 )
+            history.append(per_spk_results.copy())
             sig = tuple(
-                (s, tuple(sorted((round(a, 1), round(b, 1)) for a, b, _, _ in _claims_from_others(s))))
+                (s, tuple(sorted(_claims_from_others(s))))
                 for s in active_speakers
             )
             if sig == prev_sig:
@@ -1491,6 +1745,12 @@ def align_multispeaker_or_reordered(
             prev_sig = sig
         else:
             log(f"  🔁 [互斥迭代] 已执行 {MAX_EXCLUSION_ROUNDS} 轮")
+
+        joint = arbitrate(history[:-1])
+        if isinstance(diagnostics_out, dict):
+            diagnostics_out["ownership"] = dict(early_voice=early_judge.ready, loo=early_judge.loo_acc,
+                                                initial=initial, competition=joint)
+        log(f"  [联合归属] 初始 {initial}，互斥后 {joint}")
 
         _refine_solo_collisions(
             spk_chains=spk_chains,
@@ -1538,6 +1798,7 @@ def align_multispeaker_or_reordered(
 
         # ── 零依赖 MMS-FA 浅层声纹原型裁决 + 局部越序短句校正 ──
         vp_judge = _SpeakerVoiceprintJudge(
+            embedding_cache=embeddings,
             acoustic_ctx=acoustic_ctx,
             spk_chains=spk_chains,
             per_spk_results=per_spk_results,
@@ -1569,6 +1830,9 @@ def align_multispeaker_or_reordered(
             clause_speakers=clause_speakers,
         )
 
+        _repair_split_line_heads(spk_chains, per_spk_results, line_group, ono_clause_flags,
+                                 clause_speakers, raw_evidence, decode_head)
+
         merged_clause_map: Dict[int, List[Dict[str, Any]]] = {}
         final_streams: List[List[int]] = []
         assigned_clauses: Set[int] = set()
@@ -1596,6 +1860,17 @@ def align_multispeaker_or_reordered(
         )
         if n_skipped:
             log(f"  ✨ [跳过弧] 解码阶段直接跳过 {n_skipped} 句未发音实词/失配拟声")
+
+        if isinstance(diagnostics_out, dict) and _lr_eval_stats:
+            _vals = list(_lr_eval_stats.values())
+            _n_ev = sum(1 for v in _vals if v["has_evidence"])
+            diagnostics_out["lr_scoring_stats"] = {
+                "evaluated_clauses": len(_vals),
+                "clauses_with_evidence": _n_ev,
+                "clauses_without_evidence": len(_vals) - _n_ev,
+                "mean_valid_phonemes": float(np.mean([v["valid_phonemes"] for v in _vals])),
+                "mean_coverage": float(np.mean([v["coverage"] for v in _vals])),
+            }
 
         flat_out: List[Dict[str, Any]] = []
         for ci in range(n_clauses):

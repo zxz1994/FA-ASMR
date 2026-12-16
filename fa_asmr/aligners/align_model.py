@@ -11,12 +11,25 @@ import torchaudio
 import math
 import os
 import sys
+import threading
 import logging
 from typing import Optional, List, Dict, Any
 
 import fa_asmr.core.advanced_config as adv
 
 logger = logging.getLogger(__name__)
+
+_CANCEL_LOCAL = threading.local()
+
+
+def set_active_cancel_event(cancel_event: Optional[Any]) -> None:
+    """在当前工作线程绑定/解绑取消信号（供 GUI 停止队列在推理分块间隙秒级响应）。"""
+    _CANCEL_LOCAL.event = cancel_event
+
+
+def is_alignment_cancelled() -> bool:
+    ev = getattr(_CANCEL_LOCAL, "event", None)
+    return bool(ev is not None and ev.is_set())
 
 
 class SimpleLoraLinear(nn.Module):
@@ -395,6 +408,8 @@ def compute_emission(waveform, sample_rate, device="auto", lora_path=None,
             device_type="cuda", dtype=torch.float16, enabled=(device.type == "cuda")
         ):
             for start in range(0, total_samples, chunk_size):
+                if is_alignment_cancelled():
+                    raise InterruptedError("用户已取消对齐任务")
                 end = min(start + chunk_size, total_samples)
                 keep_frames = math.ceil((end - start) / _HOP_SAMPLES)
                 if keep_frames == 0:

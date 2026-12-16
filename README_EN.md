@@ -128,13 +128,13 @@ python tools/compact_subs.py build  --jp-dir ./subs_jp --cn-dir ./subs_cn --in-j
 python tools/compact_subs.py verify --jp-dir ./subs_jp --cn-dir ./subs_cn
 ```
 
-> **Pre-built `.exe` users**: Headless CLI is also available via `FA-ASMR.exe --cli ... --json-out summary.json` (use `--json-out` in windowed builds where console stdout is suppressed).
+> **Pre-built `.exe` users**: Headless subcommands are available on `FA-ASMR.exe` (CPU) and `FA-ASMR-GPU.exe` (CUDA) via `--cli ...`, `--subs ...` (`compact_subs`), and `--spatial-sep ...` (`fa_asmr_spatial_sep`); pass `--json-out summary.json` when invoking from non-console launchers.
 
 ---
 
 ## 4. Desktop Usage & Script Conventions
 
-* **Supported Audio Formats**: `.wav`, `.mp3`, `.flac`, `.m4a`, `.ogg`, `.aac`, `.opus`, `.wma`.
+* **Supported Audio Formats**: `.wav`, `.mp3`, `.flac`, `.ogg` natively; `.m4a`, `.aac`, `.opus`, `.wma` automatically fall back to streaming `ffmpeg` decode when `ffmpeg` is present on `PATH` or next to the executable.
 * **Smart File Pairing**:
   * Matching stems (`01_track.wav` + `01_track.txt` or `01_track〖Alice〗〖Bob〗.txt`);
   * Dual-POV suffixes (`01_A.wav` / `01_B.wav`, `Track7‗主人公視点.wav` / `Track7‗夫視点.wav`) auto-group with the shared script.
@@ -152,18 +152,18 @@ python tools/compact_subs.py verify --jp-dir ./subs_jp --cn-dir ./subs_cn
 ```text
 FA-ASMR/
 ├── AGENTS.md                        # End-to-end AI Agent operating & maintenance guide
-├── FA-ASMR_GUI.py                   # Desktop launcher, --cli router & --self-test verification
-├── fa_asmr_cli.py                   # Headless CLI (--mode auto / --export-ruby / --ruby-map / --audit-separate / --only / --json)
+├── FA-ASMR_GUI.py                   # Desktop launcher, --cli/--subs/--spatial-sep router & --self-test verification
+├── fa_asmr_cli.py                   # Headless CLI (--mode auto / --export-ruby / --ruby-map / --audit-separate / --keep-script-lines / --only / --json)
 ├── fa_asmr_spatial_sep.py           # Zero-dependency binaural ILD+IPD spatial separator (standalone & audit-linked)
 ├── lrc_end_extend.py                # Standalone LRC line-end natural extension utility
 ├── fa_asmr/                         # Core application packages (layered by responsibility)
-│   ├── core/                        # Runtime, hardware config & i18n (np_compat.py / torch_bootstrap.py / advanced_config.py / i18n.py)
+│   ├── core/                        # Runtime, audio IO, hardware config & i18n (np_compat.py / torch_bootstrap.py / audio_io.py / advanced_config.py / i18n.py)
 │   ├── text/                        # Text normalization, clause rules & ONO filtering
 │   │   ├── clause.py                # Shared data contract (F), clause boundaries & comma bridging
 │   │   ├── haruraw2norm.py          # Japanese kanji/kana/romaji to MMS-FA phoneme converter
 │   │   ├── inline_leak_clean.py     # Inline furigana leak cleaner
 │   │   ├── ono_base.py / ono_filter.py / ono_block_corpus.py  # Multi-stage ONO gate & real-word protection
-│   │   └── resegment.py / merge_short.py                      # Resegmentation & short-line merge
+│   │   └── syntax_break.py / resegment.py / merge_short.py    # UniDic syntax+acoustic DP line-breaking & short-line merge
 │   ├── aligners/                    # Acoustic forced-alignment engines
 │   │   ├── align.py                 # Single-track acoustic alignment engine
 │   │   ├── align_model.py           # MMS-FA loader, LoRA injection, FP16 / INT8 inference
@@ -177,9 +177,11 @@ FA-ASMR/
 │   │   ├── pairing.py / ruby.py / subtitles.py                # Auto-pairing, tiered ruby glossary, LRC/SRT builders
 │   │   └── audit.py                 # Post-alignment acoustic audit, dual-POV joint audit, speaker-jump & WAV clipping
 │   └── ui/                          # Obsidian Acoustic Console dark studio UI
-│       ├── console.py               # Main studio window & run controls
-│       └── widgets.py / matrix.py   # Themed widgets & multi-track task matrix
-├── tools/compact_subs.py            # Compact translation export / .srt+.lrc rebuild / 1:1 parity verifier
+│       ├── console.py               # Main studio window, queue cancel, output folder & run controls
+│       └── widgets.py / matrix.py   # Themed widgets, multi-track task matrix & audit health badges
+├── tools/                           # Stage 1 & Stage 3 automation utilities
+│   ├── extract_pdf_script.py        # Vertical / multi-tier / color-coded PDF script inspector & extractor
+│   └── compact_subs.py              # In-place patch / compact translation export / .srt+.lrc rebuild / 1:1 parity verifier
 ├── furigana/                        # 3-tier Japanese furigana annotator & heteronym overrides
 ├── lora/fa_asmr_v9e10.pt            # Bundled ASMR-specialized LoRA weights
 ├── tests/                           # Zero-dependency regression suite (stdlib unittest)

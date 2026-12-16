@@ -639,11 +639,17 @@ def run_pipeline(
     audit_sep_sources: int = 0,
     audit_clips_all: bool = False,
     audit_clips_compact: bool = False,
+    cancel_event: Optional[Any] = None,
 ):
     """V2 核心对齐管线执行入口 (默认常开静音吸附与拟声守门；传入 audio_path_b 时启用多视角联合对齐)"""
     _ensure_runtime_ready()
     import fa_asmr.aligners.align as align
+    from fa_asmr.aligners.align_model import set_active_cancel_event
     import fa_asmr.text.haruraw2norm as hn
+
+    def _check_cancel():
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("用户已取消对齐任务")
 
     if audio_path_b:
         enable_multi_order = True
@@ -666,7 +672,9 @@ def run_pipeline(
         warnings_list.append(msg)
         log(f"  ⚠ {msg}")
 
+    set_active_cancel_event(cancel_event)
     try:
+        _check_cancel()
         _norm_ruby_map = _validate_pipeline_inputs(
             script_path=script_path,
             audio_path=audio_path,
@@ -770,6 +778,7 @@ def run_pipeline(
         n_tokens = tok_data["n_tokens"]
         log(f"  ✨ 解析完成: {n_tokens} tokens, {len(alignment_tokens)} 行")
 
+        _check_cancel()
         progress_callback and progress_callback(25, "⚡ 双声道对齐计算中...")
         log("[3/4] 🎧 MMS-FA + LoRA 双声道 Better-Ear 全局 CTC 对齐 (静音吸附已启用)...")
         lora_path = _resolve_lora_path(align, lora_path, log, warn)
@@ -838,6 +847,7 @@ def run_pipeline(
                 _release_gpu(_ruby)
             return False, None, "对齐返回空结果"
 
+        _check_cancel()
         progress_callback and progress_callback(80, "✂ 断句、短句合并与拟声守门...")
         log("[4/4] 📜 组装标准 LRC 与 SRT 字幕...")
         if output_dir:
@@ -1047,6 +1057,16 @@ def run_pipeline(
             _release_gpu(_ruby)
         return True, lrc_path, None
 
+    except InterruptedError:
+        log("\n  ⏹ 任务已由用户取消")
+        if summary_out is not None:
+            summary_out.update({
+                "cancelled": True,
+                "warnings": list(warnings_list),
+            })
+        if not persist_gpu:
+            _release_gpu(_ruby)
+        return False, None, "CANCELLED"
     except Exception as e:
         import traceback
         err = traceback.format_exc()
@@ -1060,3 +1080,5 @@ def run_pipeline(
         if not persist_gpu:
             _release_gpu(_ruby)
         return False, None, err_msg
+    finally:
+        set_active_cancel_event(None)

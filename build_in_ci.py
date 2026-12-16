@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """GitHub Actions CI 环境构建与打包脚本。"""
+import hashlib
 import os
 import sys
 import shutil
@@ -52,6 +53,43 @@ def _site_packages() -> Path:
     return Path(sysconfig.get_paths()["purelib"])
 
 
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _curl_download(url: str, dest: Path) -> subprocess.CompletedProcess:
+    cmd = ["curl.exe", "-L", "--fail", "--retry", "3", "-o", str(dest), url, "--progress-bar"]
+    if os.environ.get("FA_ASMR_CURL_INSECURE", "").strip() == "1":
+        cmd.insert(1, "-k")
+    return subprocess.run(cmd)
+
+
+def _verify_optional_sha256(path: Path, env_key: str, label: str) -> str:
+    digest = _sha256_file(path)
+    expected = os.environ.get(env_key, "").strip().lower()
+    if expected and digest.lower() != expected:
+        fail(f"{label} SHA256 校验失败: 期望 {expected}, 实际 {digest}")
+    log(f"{label} SHA256: {digest[:16]}...")
+    return digest
+
+
+def run_unit_tests():
+    """打包前执行回归测试套件，阻断存在破坏性回归的产物构建。"""
+    log("构建前运行回归测试套件 (unittest) ...")
+    res = subprocess.run(
+        [sys.executable, "-m", "unittest", "discover", "-s", "tests"],
+        cwd=str(HERE),
+        env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
+    )
+    if res.returncode != 0:
+        fail(f"回归测试失败（退出码 {res.returncode}），构建已中止。")
+    log("回归测试全部通过。")
+
+
 def ensure_dbert_artifacts() -> Path:
     """确保 yomikata dBert 权重就绪。
 
@@ -80,16 +118,19 @@ def ensure_dbert_artifacts() -> Path:
     tar_path = dest.parent / "dbert-artifacts.tar.gz"
     dest.parent.mkdir(parents=True, exist_ok=True)
 
-    res = subprocess.run(["curl.exe", "-k", "-L", "--fail", "--retry", "3", "-o", str(tar_path),
-                          dbert_url, "--progress-bar"])
+    res = _curl_download(dbert_url, tar_path)
     if res.returncode != 0 or not tar_path.is_file():
         fail("dBert 权重下载失败。离线构建时请预先把 dbert-artifacts/ "
              "放入 site-packages/yomikata/ 下。")
+    _verify_optional_sha256(tar_path, "FA_ASMR_DBERT_TAR_SHA256", "dbert-artifacts.tar.gz")
 
     log("正在解包 dBert 权重 ...")
     import tarfile
     with tarfile.open(tar_path, "r") as tf:
-        tf.extractall(dest.parent)
+        if sys.version_info >= (3, 12):
+            tf.extractall(dest.parent, filter="data")
+        else:
+            tf.extractall(dest.parent)
     tar_path.unlink(missing_ok=True)
 
     if not weight.is_file():
@@ -110,9 +151,10 @@ def ensure_model():
     log(f"正在从 Meta 官方 CDN 下载 MMS-FA model.pt ...")
     t0 = time.time()
 
-    res = subprocess.run(["curl.exe", "-k", "-L", "--retry", "3", "-o", str(model_path), MODEL_URL, "--progress-bar"])
+    res = _curl_download(MODEL_URL, model_path)
     if res.returncode != 0 or not model_path.is_file():
         fail("下载 MMS-FA model.pt 失败！")
+    _verify_optional_sha256(model_path, "FA_ASMR_MMS_MODEL_SHA256", "MMS-FA model.pt")
 
     log(f"模型下载完成，耗时 {time.time()-t0:.1f}s，大小: {model_path.stat().st_size / 1e6:.1f} MB")
     return model_path
@@ -151,6 +193,9 @@ def main(variant: str):
     app_name = "FA-ASMR" if variant == "cpu" else "FA-ASMR-GPU"
     emb_src = "embedded_torch" if variant == "cpu" else "embedded_torch_cuda"
     stdlib_file = "_stdlib_imports.txt" if variant == "cpu" else "_stdlib_imports_gpu.txt"
+
+    # 0. 构建前回归测试门禁
+    run_unit_tests()
 
     # 1. 下载或确认模型
     model_src = ensure_model()
@@ -209,10 +254,16 @@ def main(variant: str):
             dst_f = dst_dir / f
             shutil.copyfile(src_f, dst_f)
 
-    # 7. 复制配置、Agent 操作指南与 LoRA
+    # 7. 复制配置、Agent 操作指南、配套工具脚本与 LoRA
     for cfg in ("fa_asmr_settings.json", "advanced_config.json", "AGENTS.md"):
         if (HERE / cfg).is_file():
             shutil.copy2(HERE / cfg, final_dir / cfg)
+    tools_src = HERE / "tools"
+    if tools_src.is_dir():
+        tools_dst = final_dir / "tools"
+        tools_dst.mkdir(parents=True, exist_ok=True)
+        for tool_py in tools_src.glob("*.py"):
+            shutil.copy2(tool_py, tools_dst / tool_py.name)
 
     # 针对 CPU / GPU 构建动态校正默认设备
     settings_dst = final_dir / "fa_asmr_settings.json"

@@ -23,6 +23,7 @@ from fa_asmr.aligners.multipersp_acoustic import (
     compute_phoneme_advantage_matrix,
     detect_clean_audio_segments,
     ensure_numba_warmed_up,
+    slice_ctc_verify_clause,
 )
 from fa_asmr.aligners.multipersp_dt import (
     build_dual_speaker_templates,
@@ -34,6 +35,10 @@ from fa_asmr.aligners.multipersp_dt import (
 from fa_asmr.aligners.multipersp_segments import (
     _build_fg_masks,
     _detect_unilateral_unsynced_clauses,
+    _joint_realign_shared_run,
+    _recover_clock_gaps,
+    _repair_shared_jump,
+    _verified_away_probes,
     align_away_speaker_by_dt,
     project_away_speaker_utterance_hmm,
     refine_home_segments,
@@ -294,6 +299,7 @@ def run_multiperspective_pipeline(
 
     # ── Step 2: 解耦双侧 2 状态 HMM 主视角判定 ──────────────────────────────
     spk_sides: Dict[str, List[Optional[str]]] = {}
+    ownership = {s: {} for s in spk_to_clauses}
     blank_id_A = int(ctx_A.get("blank", 0))
     for spk, cl in spk_to_clauses.items():
         sides, segs = segment_and_assign_home(
@@ -307,6 +313,7 @@ def run_multiperspective_pipeline(
             blank_id=blank_id_A,
             excl_A=confirmed_excl["A"],
             excl_B=confirmed_excl["B"],
+            evidence_out=ownership[spk],
         )
         spk_sides[spk] = sides
         chunk_desc = ", ".join(
@@ -355,6 +362,16 @@ def run_multiperspective_pipeline(
                     ono_clause_flags, valid_cls_all, excl_src=confirmed_excl[src_side],
                 )
                 segs_spk = solve_per_speaker_dt(H_hyb, H_1hot, act_spk, E_tgts)
+                # 短词可参与连续模板匹配，但不能单独建立角色时钟。允许主场独白作源，
+                # 此时客场可能很弱，尚无双侧同步锚点。
+                if ownership[spk] and segs_spk:
+                    sources = [
+                        (v["st"]+v["en"])/2 for ci, ev in ownership[spk].items()
+                        if ev[src_side] == "clear" and ev["role"] == spk and len(clause_tid_seqs[ci]) >= 3
+                        for v in [_clause_summary(probe_src[spk][ci])]
+                    ]
+                    segs_spk = [seg for seg in segs_spk
+                                if any(seg["src_st"] <= t <= seg["src_en"] for t in sources)]
                 per_spk_dt[(spk, src_side)] = segs_spk
                 if segs_spk:
                     F_tgts, F_sq, n_fft = build_target_fft_cache(E_tgts)
@@ -463,6 +480,8 @@ def run_multiperspective_pipeline(
             clause_surfaces=clause_surfaces,
             clause_speakers=clause_speakers,
             clause_tid_seqs=clause_tid_seqs,
+            enable_ono_gate=enable_ono_gate,
+            ownership=ownership,
         )
         tot_sh = sum(sh_stats.values())
         if tot_sh > 0:
@@ -489,7 +508,7 @@ def run_multiperspective_pipeline(
     flat_by_side: Dict[str, List[Dict[str, Any]]] = {}
     away_borderline_by_side: Dict[str, List[Dict[str, Any]]] = {"A": [], "B": []}
 
-    def _step4_one_side(target_side: str) -> Tuple[str, List[Dict[str, Any]], List[str], List[Dict[str, Any]]]:
+    def _step4_one_side(target_side: str) -> Tuple[str, Dict[int, List[Dict[str, Any]]], List[str], List[Dict[str, Any]]]:
         opp_side = "B" if target_side == "A" else "A"
         meta = side_meta[target_side]
         ctx_t = ctx_A if target_side == "A" else ctx_B
@@ -531,6 +550,18 @@ def run_multiperspective_pipeline(
                         borderline_out=bl_s,
                     )
                 else:
+                    guest = (probe_A if target_side == "A" else probe_B)[s]
+
+                    def verify_guest(ci, st, en):
+                        return slice_ctc_verify_clause(
+                            alignment_tokens[ci], ctx_t, ch_t, adv_t, st, en, 2.,
+                            meta["fg"], meta["fgc"], clause_tid_seqs[ci], build_tokens=True,
+                        )
+
+                    verified = _verified_away_probes(
+                        meta["away_cls"][s], target_side, probe_h, guest, sim_segs,
+                        ono_clause_flags, line_group, clause_tid_seqs, excl_opp | excl_target, verify_guest,
+                    )
                     amap = {
                         ci_a: [
                             {"token": t, "score": 0.0, "skipped": True, "ono_skipped": True, "line_index": ci_a}
@@ -538,6 +569,18 @@ def run_multiperspective_pipeline(
                         ]
                         for ci_a in meta["away_cls"][s]
                     }
+                    amap.update(verified)
+                def verify_local(ci, st, en):
+                    return slice_ctc_verify_clause(
+                        alignment_tokens[ci], ctx_t, ch_t, adv_t, st, en, .4,
+                        tid_seq=clause_tid_seqs[ci],
+                    )
+
+                _recover_clock_gaps(
+                    amap, target_side, probe_h, (probe_A if target_side == "A" else probe_B)[s],
+                    sim_segs, segs_s, ono_clause_flags, clause_tid_seqs, excl_opp | excl_target,
+                    verify_local, line_group,
+                )
                 # 同角色 HOME 物理碰撞保护（保留跨同步段合法倒跳，仅防客视角与同角色主视角实句叠撞）
                 home_spans_s: List[Tuple[float, float]] = []
                 for ci_h in meta["home_cls"].get(s, ()):
@@ -622,6 +665,42 @@ def run_multiperspective_pipeline(
                     _tk_a["_mp_home"] = False
             final_map.update(amap)
 
+        return target_side, final_map, side_logs, side_borderline
+
+    final_maps = {}
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        for t_side, fl_s, s_logs, s_bl in ex.map(_step4_one_side, ("A", "B")):
+            final_maps[t_side] = fl_s
+            away_borderline_by_side[t_side] = s_bl
+            for msg in s_logs:
+                log(msg)
+
+    per_spk_fft.clear()
+
+    if use_per_spk_dt and per_spk_dt and "tokenizer" in ctx_A:
+        def verify_jump(n, ci, st, en):
+            ctx, channels, adv = (ctx_A, ch_A, adv_A_np) if n == 0 else (ctx_B, ch_B, adv_B_np)
+            return slice_ctc_verify_clause(alignment_tokens[ci], ctx, channels, adv, st, en, .55,
+                                           tid_seq=clause_tid_seqs[ci])
+
+        def joint_line(n, indices, start, end, delta):
+            ctx, src, dst = (ctx_A, coop_A_np, coop_B_np) if n == 0 else (ctx_B, coop_B_np, coop_A_np)
+            return _joint_realign_shared_run(
+                indices, alignment_tokens, line_group, ono_clause_flags, clause_surfaces,
+                clause_speakers, ctx, src, dst, start, end, -delta,
+            )
+
+        for spk, clauses in spk_to_clauses.items():
+            fixed = _repair_shared_jump(
+                clauses, spk_sides[spk], (final_maps["A"], final_maps["B"]),
+                [per_spk_dt.get((spk, side), []) for side in "AB"], line_group,
+                ono_clause_flags, clause_tid_seqs, confirmed_excl["A"] | confirmed_excl["B"],
+                joint_line, verify_jump,
+            )
+            if fixed:
+                log(f"  [Step 4 SHARED] {spk} 局部重对齐 {fixed} 处")
+
+    for side, final_map in final_maps.items():
         flat_side: List[Dict[str, Any]] = []
         for ci in range(n_c):
             if ci in final_map:
@@ -631,16 +710,7 @@ def run_multiperspective_pipeline(
                     {"token": t, "score": 0.0, "skipped": True, "ono_skipped": True, "line_index": ci}
                     for t in alignment_tokens[ci]
                 )
-        return target_side, flat_side, side_logs, side_borderline
-
-    with ThreadPoolExecutor(max_workers=2) as ex:
-        for t_side, fl_s, s_logs, s_bl in ex.map(_step4_one_side, ("A", "B")):
-            flat_by_side[t_side] = fl_s
-            away_borderline_by_side[t_side] = s_bl
-            for msg in s_logs:
-                log(msg)
-
-    per_spk_fft.clear()
+        flat_by_side[side] = flat_side
 
     dur_A_sec = float(coop_A_np.shape[0] * FRAME_SEC)
     dur_B_sec = float(coop_B_np.shape[0] * FRAME_SEC)
@@ -672,6 +742,7 @@ def run_multiperspective_pipeline(
         "delta_sec": delta_sec,
         "sim_segs": sim_segs,
         "spk_persp_pref": spk_persp_pref,
+        "ownership": ownership,
         "spk_stats": spk_stats,
         "probe_streams": streams,
         "frame_sec": float(FRAME_SEC),

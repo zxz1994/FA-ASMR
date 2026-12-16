@@ -303,6 +303,8 @@ def post_process_and_merge_streams(
                     sub_ar.append(orig_rl_ar[orig_i])
                     sub_tok_map[sub_fi] = new_i
                     it_copy["_ms_score"] = float(orig_rl_ar[orig_i].get("score", -10.0))
+                    if orig_rl_ar[orig_i].get("stage") == "shared_ono_waveform":
+                        it_copy["_verified_ono"] = True
                 if orig_i in orig_rl_time:
                     sub_rl_time[new_i] = orig_rl_time[orig_i]
 
@@ -526,11 +528,13 @@ def post_process_and_merge_streams(
                                 for i_c, (c_idxs, is_ono_c, _, _) in enumerate(line_clauses):
                                     if is_ono_c and (i_c < first_sem_idx or i_c > last_sem_idx):
                                         surf_edge = "".join(sub_rl[p].get("orig", "") for p in c_idxs)
-                                        if surf_edge not in _CONV_KEEP_SET:
+                                        if surf_edge not in _CONV_KEEP_SET and not all(
+                                            sub_rl[p].get("_verified_ono") for p in c_idxs
+                                        ):
                                             _drop_clause_and_punct(c_idxs, sub_rl, ln_start, ln_end)
                             else:
                                 for c_idxs, is_ono_c, _, _ in line_clauses:
-                                    if is_ono_c:
+                                    if is_ono_c and not all(sub_rl[p].get("_verified_ono") for p in c_idxs):
                                         _drop_clause_and_punct(c_idxs, sub_rl, ln_start, ln_end)
                         elif line_clauses:
                             if has_sem:
@@ -560,7 +564,9 @@ def post_process_and_merge_streams(
                                 all_p = [p for c_idxs, _, _, _ in line_clauses for p in c_idxs]
                                 scs_all = [float(sub_rl[p].get("_ms_score", -10.0)) for p in all_p]
                                 mean_sc = (sum(scs_all) / len(scs_all)) if scs_all else -10.0
-                                if (l_en - l_st) < 0.55 or mean_sc < -2.20:
+                                if ((l_en - l_st) < 0.55 or mean_sc < -2.20) and not all(
+                                    sub_rl[p].get("_verified_ono") for p in all_p
+                                ):
                                     for c_idxs, _, _, _ in line_clauses:
                                         _drop_clause_and_punct(c_idxs, sub_rl, ln_start, ln_end)
                 ln_start = idx_i + 1
