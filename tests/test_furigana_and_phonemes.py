@@ -241,6 +241,27 @@ class TestFuriganaAndPhonemeFixes(unittest.TestCase):
         self.assertEqual(self.ra.annotate("五分", use_yomikata=False), "{五|ご}{分|ふん}")
         self.assertEqual(self.ra.annotate("三杯", use_yomikata=False), "{三|さん}{杯|ばい}")
 
+    def test_clause_final_drawl_capped_to_two_mora(self):
+        # Clause-final type=3 drawls (incl. before trailing ん/punct) cap to 2-mora (no 5-11 vowel overshoot)
+        toks_ha = process_haruhi_line("みんなはぁ～", lang="jaen")
+        self.assertEqual(toks_ha[-1]["pron"], "haa")
+
+        toks_te = process_haruhi_line("見せてぇ～ん♪", lang="jaen")
+        te_prons = [t["pron"] for t in toks_te if t.get("pron")]
+        self.assertEqual(te_prons[-2:], ["tee", "n"])
+
+        toks_byu = process_haruhi_line("びゅう～～～～…♪", lang="jaen")
+        byu_prons = [t["pron"] for t in toks_byu if t.get("pron")]
+        self.assertEqual(byu_prons[-1], "uu")
+
+        # Mid-word type=3 and type=2 kanji long vowels keep legacy expansion for calibrated skip/segment thresholds
+        toks_mid = process_haruhi_line("かたーくして", lang="jaen")
+        mid_prons = [t["pron"] for t in toks_mid if t.get("pron")]
+        self.assertTrue(any(p.endswith("aaaaa") for p in mid_prons), f"Expected mid-word 5-vowel: {mid_prons}")
+        toks_kanji = process_haruhi_line("{女性|じょせー}です", lang="jaen")
+        k_prons = [t["pron"] for t in toks_kanji if t.get("pron")]
+        self.assertTrue(any(p.endswith("eeeee") for p in k_prons), f"Expected type=2 5-vowel: {k_prons}")
+
 
 if __name__ == "__main__":
     unittest.main()

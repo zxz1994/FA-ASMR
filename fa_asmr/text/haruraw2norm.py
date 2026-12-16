@@ -1015,9 +1015,22 @@ def _annotate_pron(result):
                     base_pron = safe_kks_convert(base_chars).replace('-', '') if base_chars else ''
                     if base_pron:
                         v = base_pron[-1]
-                        # 1 个符号 -> 展开为 5 个元音 (base_pron 自带 1 个 + 补 4 个)
-                        # N 个符号 -> 展开为 5 + 2 * (N - 1) 个元音 (补 4 + 2 * (N - 1) 个)
-                        add_count = 4 + 2 * (num_prolong - 1)
+                        # 判定是否为「子句末尾拖音」（type=3 且后方紧接标点/换行/行尾，或仅隔单音节 ん/ン 后接边界）：
+                        # 句尾拖音若展开为 5+2*(N-1) 个重复元音，因右侧无辅音锚点阻挡，CTC 会跨越静音
+                        # 强行吞入下一句 1~3.6 秒以凑齐 5~11 个元音峰；收拢为标准 2 拍后，真实长尾音
+                        # 由 Step 1 声学拖尾延续精准接管，既不截断拖音又彻底消除句尾过冲。
+                        is_clause_final_drawl = False
+                        if result[i].get('type') == 3:
+                            k_nxt = i + 1
+                            if k_nxt < len(result) and result[k_nxt].get('orig', '') in ('ん', 'ン'):
+                                k_nxt += 1
+                            if k_nxt >= len(result) or result[k_nxt].get('type') == 0:
+                                is_clause_final_drawl = True
+                        if is_clause_final_drawl:
+                            add_count = 0 if (len(base_pron) >= 2 and base_pron[-2] == v) else 1
+                        else:
+                            # 词中长音与汉字注音保留既有 5+2*(N-1) 展开，维持既有双视角切块与跳过弧标定
+                            add_count = 4 + 2 * (num_prolong - 1)
                         pron = base_pron + v * add_count
                     else:
                         # 孤立长音符（如标点后的独立 ー/～）无前置元音可延续，按无声符号置空，
