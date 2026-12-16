@@ -12,6 +12,7 @@ from fa_asmr.aligners.align_trellis import (
     TokenSpan,
     _decode_and_group_spans,
     _viterbi_unified_nogil,
+    _viterbi_unified_parallel,
 )
 
 # 兼容既有导出名（指向 align_trellis 中的统一 nogil 内核）
@@ -35,8 +36,10 @@ class MultiSpeakerCTCAligner:
         n_pure_continuation_lookahead_frames: int = 4,
         n_pure_continuation_drop_threshold: float = 1.0,
         n_pure_continuation_drop_ramp: float = 2.0,
+        use_parallel: bool = False,
     ):
         self.blank = int(blank)
+        self.use_parallel = bool(use_parallel)
         self.frame_sec = float(frame_sec)
         self.nasal_token_id = int(nasal_token_id)
         self.intra_blank_penalty = float(intra_blank_penalty)
@@ -81,8 +84,14 @@ class MultiSpeakerCTCAligner:
         alt_branches: Optional[Sequence[Dict[str, Any]]] = None,
     ) -> List[List[TokenSpan]]:
         chosen_alts: List[Dict[str, Any]] = []
+        _decoder_fn = _viterbi_multispeaker_duration
+        if self.use_parallel:
+            _n_frames = int(emission.shape[0]) if hasattr(emission, "shape") else 0
+            _n_toks = sum(len(line) for line in targets)
+            if _n_frames >= 4000 and _n_toks >= 300:
+                _decoder_fn = _viterbi_unified_parallel
         grouped_spans, path_copy, final_score, hit_mask = _decode_and_group_spans(
-            decoder=_viterbi_multispeaker_duration,
+            decoder=_decoder_fn,
             emission=emission,
             targets=targets,
             blank=self.blank,

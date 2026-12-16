@@ -90,7 +90,7 @@ hiddenimports = [
     'fa_asmr.text.resegment',
     'fa_asmr.text.merge_short', 'fa_asmr.text.haruraw2norm', 'fa_asmr.text.inline_leak_clean',
     'fa_asmr.aligners', 'fa_asmr.aligners.align', 'fa_asmr.aligners.align_model',
-    'fa_asmr.aligners.align_acoustic', 'fa_asmr.aligners.align_trellis',
+    'fa_asmr.aligners.align_acoustic', 'fa_asmr.aligners.align_trellis', 'fa_asmr.aligners.align_trellis_kernels',
     'fa_asmr.aligners.align_post', 'fa_asmr.aligners.align_utils',
     'fa_asmr.aligners.polyphone_lexicon',
     'fa_asmr.aligners.multispeaker',

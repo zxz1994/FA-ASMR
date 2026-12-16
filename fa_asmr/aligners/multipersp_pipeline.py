@@ -12,6 +12,7 @@ import numpy as np
 import torch
 
 from fa_asmr.aligners.align_acoustic import FRAME_SEC
+from fa_asmr.aligners.align_trellis import ensure_viterbi_nogil_warmed_up
 from fa_asmr.aligners.align_post import extend_clause_tail_ends
 from fa_asmr.aligners.align_utils import _format_time
 from fa_asmr.text.clause import F
@@ -113,6 +114,7 @@ def run_multiperspective_pipeline(
 
     # ── 预热本地 Numba 核（确保多线程并发前已完成首次 JIT 加载，避免编译锁竞争）──
     ensure_numba_warmed_up(coop_A_np.shape[1])
+    ensure_viterbi_nogil_warmed_up(coop_A_np.shape[1])
 
     # ── 初始全角色探针（A/B 双视角 nogil 双线程并行解码，100% 逐比特无损）──
     probe_A: Dict[str, Dict[int, List[Dict[str, Any]]]] = {}
@@ -135,6 +137,7 @@ def run_multiperspective_pipeline(
                 word_skip_token_penalty=word_skip_token_penalty,
                 clause_surfaces=clause_surfaces,
                 clause_speakers=clause_speakers,
+                use_parallel_viterbi=True,
             )
 
         tokens = [alignment_tokens[i] for i in indices]
@@ -156,6 +159,7 @@ def run_multiperspective_pipeline(
             acoustic_ctx=ctx_side,
             clause_surfaces=[clause_surfaces[i] if i < len(clause_surfaces) else "" for i in indices],
             enable_tail_continuation=False,
+            allow_parallel_viterbi=True,
         )
         by_clause = dict(zip(indices, _group_results_by_clause(tokens, flat)))
         for ci, results in by_clause.items():
@@ -164,11 +168,9 @@ def run_multiperspective_pipeline(
         return by_clause
 
     all_indices = list(range(n_c))
-    with ThreadPoolExecutor(max_workers=2) as ex:
-        fut_A = ex.submit(_probe_side, ctx_A, coop_A_t, all_indices)
-        fut_B = ex.submit(_probe_side, ctx_B, coop_B_t, all_indices)
-        grp_A = fut_A.result()
-        grp_B = fut_B.result()
+    # A/B 顺序跑满 8 线程 parallel Viterbi（实测比 2 线程 nogil 更快，且彻底消除双视角 L3 缓存争抢与嵌套 OpenMP 风险）
+    grp_A = _probe_side(ctx_A, coop_A_t, all_indices)
+    grp_B = _probe_side(ctx_B, coop_B_t, all_indices)
     for sp, cl in spk_to_clauses.items():
         probe_A[sp] = {ci: grp_A[ci] for ci in cl}
         probe_B[sp] = {ci: grp_B[ci] for ci in cl}

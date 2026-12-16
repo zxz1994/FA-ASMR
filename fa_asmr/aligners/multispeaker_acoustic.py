@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import threading
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -1143,14 +1144,9 @@ def _rescue_out_of_order_short_clauses(
             if f_hi <= f_lo + 4:
                 continue
 
-            # Top-K 局部窗口重解：逐轮遮罩已检出区间，最多考察 K 个不重叠落点，综合 CTC + 声纹 + 避碰择优
-            em_win = base_emission_2d.clone()
-            if f_lo > 0:
-                em_win[:f_lo, valid_cls] = -15.0
-                em_win[:f_lo, blank_id] = 0.0
-            if f_hi < T_all:
-                em_win[f_hi:, valid_cls] = -15.0
-                em_win[f_hi:, blank_id] = 0.0
+            # Top-K 局部窗口重解：仅切片 [f_lo:f_hi] 局部帧矩阵，逐轮遮罩已检出区间，最多考察 K 个不重叠落点，综合 CTC + 声纹 + 避碰择优
+            em_win = base_emission_2d[f_lo:f_hi].clone()
+            W_win = int(f_hi - f_lo)
 
             best_cand = None
             n_passes = max(1, int(top_k))
@@ -1169,6 +1165,7 @@ def _rescue_out_of_order_short_clauses(
                     clause_surfaces=clause_surfaces,
                     clause_speakers=clause_speakers,
                     log_callback=None,
+                    frame_window=(f_lo, f_hi),
                 )
                 ev = _eval_block(sp, block, realigned, other_spans)
                 if ev is None:
@@ -1184,9 +1181,9 @@ def _rescue_out_of_order_short_clauses(
                     if best_cand is None or rank_sc > best_cand[0]:
                         best_cand = (rank_sc, ev, realigned)
 
-                # 遮罩本轮候选区间，以便下一轮发掘窗内其他非重叠落点
-                m0 = max(f_lo, int(np.floor(ev["st"] / FRAME_SEC)) - 2)
-                m1 = min(f_hi, int(np.ceil(ev["en"] / FRAME_SEC)) + 2)
+                # 遮罩本轮候选区间（局部窗口坐标），以便下一轮发掘窗内其他非重叠落点
+                m0 = max(0, int(np.floor(ev["st"] / FRAME_SEC)) - 2 - f_lo)
+                m1 = min(W_win, int(np.ceil(ev["en"] / FRAME_SEC)) + 2 - f_lo)
                 if m1 <= m0:
                     break
                 em_win[m0:m1, valid_cls] = -15.0
@@ -1245,6 +1242,8 @@ def _align_clauses_with_context(
     enable_blank_separation: bool = True,
     blank_sep_penalty: float = 2.2,
     sub_clause_indices: Optional[Sequence[int]] = None,
+    frame_window: Optional[Tuple[int, int]] = None,
+    use_parallel_viterbi: bool = False,
 ) -> List[Dict[str, Any]]:
     """使用预提取的 acoustic_ctx 对给定的 text_tokens 执行全局 CTC 对齐。"""
     tokenizer = acoustic_ctx["tokenizer"]
@@ -1259,6 +1258,7 @@ def _align_clauses_with_context(
         n_pure_continuation_drop_threshold=1.0,
         n_pure_continuation_drop_ramp=2.0,
         frame_sec=FRAME_SEC,
+        use_parallel=bool(use_parallel_viterbi and frame_window is None),
     )
 
     lines = []
@@ -1306,8 +1306,33 @@ def _align_clauses_with_context(
     else:
         emission_for_align = acoustic_ctx["stereo_emission"][0].cpu()
 
-    _flat_n = sum(len(line) for line in targets)
+    _win_f_lo = 0
+    _win_len = int(emission_for_align.shape[0])
+    speech_frame_mask = acoustic_ctx.get("speech_frame_mask")
     head_silence_end = acoustic_ctx["head_silence_end"]
+    mono_rms = acoustic_ctx["mono_rms"]
+
+    if frame_window is not None:
+        _f_lo = max(0, int(frame_window[0]))
+        _f_hi = max(_f_lo + 1, int(frame_window[1]))
+        _win_len = _f_hi - _f_lo
+        _win_f_lo = _f_lo
+        if int(emission_for_align.shape[0]) != _win_len:
+            emission_for_align = emission_for_align[_f_lo:_f_hi]
+        if filler_frame_logp is not None and len(filler_frame_logp) != _win_len:
+            filler_frame_logp = filler_frame_logp[_f_lo:_f_hi]
+        if speech_frame_mask is not None and len(speech_frame_mask) != _win_len:
+            speech_frame_mask = speech_frame_mask[_f_lo:_f_hi]
+        if head_silence_end is not None and len(head_silence_end) != _win_len:
+            head_silence_end = np.clip(
+                head_silence_end[_f_lo:_f_hi].astype(np.int64) - np.int64(_f_lo),
+                0,
+                _win_len,
+            ).astype(np.int32)
+        if mono_rms is not None and len(mono_rms) != _win_len:
+            mono_rms = mono_rms[_f_lo:_f_hi]
+
+    _flat_n = sum(len(line) for line in targets)
     head_silence_penalty, _ = build_head_token_silence_penalties(
         targets=targets,
         line_group=line_group,
@@ -1372,17 +1397,54 @@ def _align_clauses_with_context(
         if bool((min_blank_sep_frames > 0).any()):
             eff_blank_sep_penalty = float(blank_sep_penalty)
             if bool((sep_phoneme_id >= 0).any()):
-                em_for_sep = (
-                    emission_for_align.detach().cpu().numpy()
-                    if hasattr(emission_for_align, "detach")
-                    else np.asarray(emission_for_align, dtype=np.float32)
+                _ctx_lock = acoustic_ctx.get("_ctx_lock")
+                if _ctx_lock is None:
+                    _ctx_lock = threading.Lock()
+                    acoustic_ctx["_ctx_lock"] = _ctx_lock
+                _base_ref = (
+                    acoustic_ctx["stereo_emission"][0]
+                    if custom_emission_2d is None
+                    else custom_emission_2d
                 )
-                phone_continuing_mask = compute_phone_continuing_mask(
-                    em_for_sep,
-                    speech_frame_mask=acoustic_ctx.get("speech_frame_mask"),
-                    blank=blank,
-                    ignored_classes=ignored_classes,
-                )
+                _pcm_cache = acoustic_ctx.get("_pcm_readonly_cache")
+                _cached_full_pcm = None
+                if _pcm_cache is not None:
+                    _entry = _pcm_cache.get(id(_base_ref))
+                    if _entry is not None and _entry.get("ref") is _base_ref:
+                        _cached_full_pcm = _entry.get("pcm")
+                        if _cached_full_pcm is None:
+                            with _ctx_lock:
+                                _cached_full_pcm = _entry.get("pcm")
+                                if _cached_full_pcm is None:
+                                    _full_em_np = (
+                                        _base_ref.detach().cpu().numpy()
+                                        if hasattr(_base_ref, "detach")
+                                        else np.asarray(_base_ref, dtype=np.float32)
+                                    )
+                                    _cached_full_pcm = compute_phone_continuing_mask(
+                                        _full_em_np,
+                                        speech_frame_mask=acoustic_ctx.get("speech_frame_mask"),
+                                        blank=blank,
+                                        ignored_classes=ignored_classes,
+                                    )
+                                    _entry["pcm"] = _cached_full_pcm
+                if _cached_full_pcm is not None:
+                    if frame_window is not None:
+                        phone_continuing_mask = _cached_full_pcm[_win_f_lo : _win_f_lo + _win_len]
+                    else:
+                        phone_continuing_mask = _cached_full_pcm
+                else:
+                    em_for_sep = (
+                        emission_for_align.detach().cpu().numpy()
+                        if hasattr(emission_for_align, "detach")
+                        else np.asarray(emission_for_align, dtype=np.float32)
+                    )
+                    phone_continuing_mask = compute_phone_continuing_mask(
+                        em_for_sep,
+                        speech_frame_mask=speech_frame_mask,
+                        blank=blank,
+                        ignored_classes=ignored_classes,
+                    )
 
     _alt_branches = None
     _clause_alt_prons = acoustic_ctx.get("clause_alt_prons")
@@ -1400,7 +1462,7 @@ def _align_clauses_with_context(
         emission_for_align,
         targets,
         blank_punct_mask=[False] * (_flat_n + 1),
-        speech_frame_mask=acoustic_ctx["speech_frame_mask"],
+        speech_frame_mask=speech_frame_mask,
         line_group=line_group,
         head_token_silence_end=head_silence_end,
         head_token_silence_penalty=head_silence_penalty,
@@ -1419,16 +1481,26 @@ def _align_clauses_with_context(
     )
     if _alt_branches:
         # 以「最后一次解码该子句」的结果为准：先清掉本次候选分支的旧记录，再写入本次胜出项，
-        # 避免早期互斥轮次的切读残留在日志/统计里。
-        _chosen_map = acoustic_ctx.setdefault("_chosen_alts_by_clause", {})
-        for _br in _alt_branches:
-            _chosen_map.pop((_br.get("clause_idx"), _br.get("surface", "")), None)
-        for _ca in (getattr(aligner, "_last_chosen_alts", None) or []):
-            _ci_ca = _ca.get("clause_idx")
-            if _ci_ca is not None:
-                _chosen_map[(_ci_ca, _ca.get("surface", ""))] = _ca
+        # 避免早期互斥轮次的切读残留在日志/统计里。加锁以支持多线程 Pass 1 并发安全。
+        _ctx_lock = acoustic_ctx.get("_ctx_lock")
+        if _ctx_lock is None:
+            _ctx_lock = threading.Lock()
+            acoustic_ctx["_ctx_lock"] = _ctx_lock
+        with _ctx_lock:
+            _chosen_map = acoustic_ctx.setdefault("_chosen_alts_by_clause", {})
+            for _br in _alt_branches:
+                _chosen_map.pop((_br.get("clause_idx"), _br.get("surface", "")), None)
+            for _ca in (getattr(aligner, "_last_chosen_alts", None) or []):
+                _ci_ca = _ca.get("clause_idx")
+                if _ci_ca is not None:
+                    if _win_f_lo > 0:
+                        _ca = dict(_ca)
+                        if "start_frame" in _ca and _ca["start_frame"] is not None:
+                            _ca["start_frame"] = int(_ca["start_frame"]) + _win_f_lo
+                        if "end_frame" in _ca and _ca["end_frame"] is not None:
+                            _ca["end_frame"] = int(_ca["end_frame"]) + _win_f_lo
+                    _chosen_map[(_ci_ca, _ca.get("surface", ""))] = _ca
 
-    mono_rms = acoustic_ctx["mono_rms"]
     mono_floor = acoustic_ctx["mono_floor"]
     silence_thresh = min(mono_floor + 4.0, -45.0)
 
@@ -1533,13 +1605,18 @@ def _align_clauses_with_context(
                 _c_st = max(int(_sp.start), _u_st_f)
                 _c_en = min(int(_sp.end), _u_en_f)
                 if _c_en > _c_st:
-                    _p_spans.append((_tid, _c_st, _c_en))
+                    _p_spans.append((_tid, _c_st + _win_f_lo, _c_en + _win_f_lo))
             _r["_phone_spans"] = tuple(_p_spans)
-            _r["_phone_spans_ref"] = (_u_st_s, _u_en_s)
+            _win_off_sec = float(_win_f_lo) * FRAME_SEC
+            _r["_phone_spans_ref"] = (_u_st_s + _win_off_sec, _u_en_s + _win_off_sec)
         _res_cursor += _n_raw
 
+    _win_off_sec = float(_win_f_lo) * FRAME_SEC
     for r in results:
         if r.get("original_start") is not None:
+            if _win_f_lo > 0:
+                r["original_start"] = float(r["original_start"]) + _win_off_sec
+                r["original_end"] = float(r["original_end"]) + _win_off_sec
             r["start"] = _format_time(r["original_start"])
             r["end"] = _format_time(r["original_end"])
 
@@ -1665,6 +1742,8 @@ def _align_subset_clauses(
     log_callback: Optional[Callable[[str], None]] = None,
     enable_blank_separation: bool = True,
     blank_sep_penalty: float = 2.2,
+    frame_window: Optional[Tuple[int, int]] = None,
+    use_parallel_viterbi: bool = False,
 ) -> Dict[int, List[Dict[str, Any]]]:
     if not sub_indices:
         return {}
@@ -1694,6 +1773,8 @@ def _align_subset_clauses(
         enable_blank_separation=enable_blank_separation,
         blank_sep_penalty=blank_sep_penalty,
         sub_clause_indices=sub_indices,
+        frame_window=frame_window,
+        use_parallel_viterbi=use_parallel_viterbi,
     )
     grouped = _group_results_by_clause(sub_tokens, sub_res)
     out: Dict[int, List[Dict[str, Any]]] = {}

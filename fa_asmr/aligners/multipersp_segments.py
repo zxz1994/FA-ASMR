@@ -777,19 +777,17 @@ def refine_home_segments(
                     continue
 
                 sub_sem = [run_cls[p_idx] for p_idx in sem_pos[k0 : k1 + 1]]
-                em_win = em_mod.clone()
-                if f_lo > 0:
-                    em_win[:f_lo, valid_cls] = -15.0
-                    em_win[:f_lo, blank_id] = 0.0
-                if f_hi < T_all:
-                    em_win[f_hi:, valid_cls] = -15.0
-                    em_win[f_hi:, blank_id] = 0.0
-                for o_st, o_en in other_own_spans:
-                    of0 = max(f_lo, int(np.floor(o_st / FRAME_SEC)))
-                    of1 = min(f_hi, int(np.ceil(o_en / FRAME_SEC)))
-                    if of1 > of0:
-                        em_win[of0:of1, valid_cls] = -15.0
-                        em_win[of0:of1, blank_id] = 0.0
+                W_win = int(f_hi - f_lo)
+                if other_own_spans:
+                    em_win = em_mod[f_lo:f_hi].clone()
+                    for o_st, o_en in other_own_spans:
+                        of0 = max(0, int(np.floor(o_st / FRAME_SEC)) - f_lo)
+                        of1 = min(W_win, int(np.ceil(o_en / FRAME_SEC)) - f_lo)
+                        if of1 > of0:
+                            em_win[of0:of1, valid_cls] = -15.0
+                            em_win[of0:of1, blank_id] = 0.0
+                else:
+                    em_win = em_mod
 
                 realigned_blk = _align_subset_clauses(
                     sub_indices=sub_sem,
@@ -806,6 +804,7 @@ def refine_home_segments(
                     enable_word_skip=False,
                     clause_surfaces=clause_surfaces,
                     clause_speakers=clause_speakers,
+                    frame_window=(f_lo, f_hi),
                 )
                 old_scs = [_unmasked_clause_mean_score(out[spk][ci], coop_np, tok_dict) for ci in sub_sem]
                 old_solo_ov = sum(

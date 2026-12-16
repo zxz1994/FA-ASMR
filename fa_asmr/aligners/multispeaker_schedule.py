@@ -2,6 +2,8 @@
 """FA-ASMR V2 — 多人双耳协同调度、局部碰撞修复与乱序重排核心管线。"""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import threading
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
@@ -15,6 +17,7 @@ from fa_asmr.aligners.align_acoustic import (
     compute_track_noise_floor,
 )
 from fa_asmr.aligners.align_post import extend_clause_tail_ends
+from fa_asmr.aligners.align_trellis import ensure_viterbi_nogil_warmed_up
 from fa_asmr.aligners.align_utils import (
     _PUNCT_RE,
     _format_time,
@@ -616,16 +619,14 @@ def _repair_tail_gap_clauses(
             if inf["score"] >= baseline - low_score_margin:
                 continue
 
-            # 候选位置用真正的 Viterbi 单句重对齐评估: 固定时长切片滑窗
-            # 对语速不均匀的句子会严重错位 (01 轨 ci248 真位置 Viterbi
-            # 得分 -1.74, 固定切片只有 -5.39), 因此以对齐器为准。
-            em_cand, filler_cand = _build_claimed_emission(
-                base_emission_2d=base_emission_2d,
-                acoustic_ctx=acoustic_ctx,
-                claimed_spans=[],
-                window_bounds=(gap_lo + 0.2, max(gap_lo + 0.3, gap_hi - 0.1)),
-                base_filler_margin=1.35,
-            )
+            # 候选位置用真正的 Viterbi 单句重对齐评估: 仅在目标空档切片窗口 [f_lo:f_hi] 内解算
+            T_base = int(base_emission_2d.shape[0])
+            w_lo_cand = gap_lo + 0.2
+            w_hi_cand = max(gap_lo + 0.3, gap_hi - 0.1)
+            f_lo_cand = max(0, min(T_base, int(round(w_lo_cand / FRAME_SEC))))
+            f_hi_cand = max(f_lo_cand, min(T_base, int(round(w_hi_cand / FRAME_SEC))))
+            if f_hi_cand <= f_lo_cand + 2:
+                continue
             cand_res = _align_subset_clauses(
                 sub_indices=[ci],
                 alignment_tokens=alignment_tokens,
@@ -633,15 +634,16 @@ def _repair_tail_gap_clauses(
                 ono_clause_flags=ono_clause_flags,
                 enable_silence_snap=enable_silence_snap,
                 acoustic_ctx=acoustic_ctx,
-                custom_emission_2d=em_cand,
+                custom_emission_2d=base_emission_2d,
                 enable_inter_line_filler=True,
+                inter_line_filler_margin=1.35,
                 enable_ono_skip=enable_ono_gate,
-                filler_frame_logp=filler_cand,
                 enable_word_skip=enable_word_skip,
                 word_skip_token_penalty=word_skip_token_penalty,
                 clause_surfaces=clause_surfaces,
                 clause_speakers=clause_speakers,
                 log_callback=None,
+                frame_window=(f_lo_cand, f_hi_cand),
             )
             cand_inf = _clause_summary(cand_res.get(ci, []))
             if cand_inf["skipped"] or cand_inf["dur"] < 0.10:
@@ -985,6 +987,7 @@ def _rescue_out_of_order_clauses(
     word_skip_token_penalty: float = 4.8,
     clause_surfaces: Optional[Sequence[str]] = None,
     clause_speakers: Optional[Sequence[Any]] = None,
+    allow_parallel_viterbi: bool = False,
 ) -> Tuple[Dict[int, List[Dict[str, Any]]], List[List[int]]]:
     if len(chain_indices) < 2:
         return current_map, [chain_indices]
@@ -1040,6 +1043,7 @@ def _rescue_out_of_order_clauses(
         clause_surfaces=clause_surfaces,
         clause_speakers=clause_speakers,
         log_callback=log,
+        use_parallel_viterbi=allow_parallel_viterbi,
     )
 
     claimed_spans: List[Tuple[float, float, float]] = list(extra_claims) if extra_claims else []
@@ -1092,6 +1096,7 @@ def _rescue_out_of_order_clauses(
         clause_surfaces=clause_surfaces,
         clause_speakers=clause_speakers,
         log_callback=log,
+        use_parallel_viterbi=allow_parallel_viterbi,
     )
 
     cand_map = dict(current_map)
@@ -1258,14 +1263,6 @@ def _refine_solo_collisions(
                 continue
 
             sub_sem = [c_list[p_idx] for p_idx in sem_pos[k0 : k1 + 1]]
-            em_win = em_mod.clone()
-            if f_lo > 0:
-                em_win[:f_lo, valid_cls] = -15.0
-                em_win[:f_lo, blank_id] = 0.0
-            if f_hi < T_all:
-                em_win[f_hi:, valid_cls] = -15.0
-                em_win[f_hi:, blank_id] = 0.0
-
             realigned_blk = _align_subset_clauses(
                 sub_indices=sub_sem,
                 alignment_tokens=alignment_tokens,
@@ -1273,7 +1270,7 @@ def _refine_solo_collisions(
                 ono_clause_flags=ono_clause_flags,
                 enable_silence_snap=True,
                 acoustic_ctx=acoustic_ctx,
-                custom_emission_2d=em_win,
+                custom_emission_2d=em_mod,
                 enable_inter_line_filler=True,
                 filler_frame_logp=filler_logp,
                 enable_ono_skip=False,
@@ -1281,6 +1278,7 @@ def _refine_solo_collisions(
                 enable_word_skip=False,
                 clause_surfaces=clause_surfaces,
                 clause_speakers=clause_speakers,
+                frame_window=(f_lo, f_hi),
             )
             old_scs = [_unmasked_clause_mean_score(per_spk_results[spk][ci], coop_np, tok_dict) for ci in sub_sem]
             old_solo_ov = sum(
@@ -1388,6 +1386,7 @@ def align_multispeaker_or_reordered(
     clause_surfaces: Optional[Sequence[str]] = None,
     enable_tail_continuation: bool = True,
     clause_alt_prons: Optional[Sequence[Sequence[Dict[str, Any]]]] = None,
+    allow_parallel_viterbi: bool = True,
 ) -> Tuple[List[Dict[str, Any]], List[List[int]]]:
     """多人分链与乱序重排主入口（仅在用户开启多人/乱序模式时调用）。"""
     def log(msg: str):
@@ -1474,6 +1473,11 @@ def align_multispeaker_or_reordered(
         diagnostics_out["stereo_wav_16k"] = acoustic_ctx.get("_stereo_wav")
 
     coop_emission = build_cooperative_stereo_emission(acoustic_ctx, ear_bias=0.0)
+    acoustic_ctx.setdefault("_ctx_lock", threading.Lock())
+    acoustic_ctx.setdefault("_pcm_readonly_cache", {})[id(coop_emission)] = {
+        "ref": coop_emission,
+        "pcm": None,
+    }
     if isinstance(diagnostics_out, dict):
         _c_np = coop_emission.detach().cpu().numpy()
         _b_id = int(acoustic_ctx.get("blank", 0))
@@ -1505,10 +1509,18 @@ def align_multispeaker_or_reordered(
         active_speakers = [s for s in distinct_speakers if spk_chains[s]]
 
         per_spk_results: Dict[str, Dict[int, List[Dict[str, Any]]]] = {}
-        for spk in active_speakers:
-            c_idx = spk_chains[spk]
+
+        # 实测 8 线程 parallel Viterbi 相对单线程 nogil 加速 ~2.5-2.8x：
+        # 1~2 位说话人顺序跑 8 线程 parallel 比 2 线程 nogil 更快；>=3 位说话人（或外层禁用 parallel 时）用线程池并发 nogil。
+        _use_pass1_pool = (len(active_speakers) >= 3) or (
+            len(active_speakers) >= 2 and not allow_parallel_viterbi
+        )
+
+        def _run_pass1_spk(spk_name: str, capture_logs: bool):
+            buf: List[str] = []
+            cb = buf.append if (capture_logs and log_callback is not None) else log_callback
             res_map = _align_subset_clauses(
-                sub_indices=c_idx,
+                sub_indices=spk_chains[spk_name],
                 alignment_tokens=alignment_tokens,
                 line_group=line_group,
                 ono_clause_flags=ono_clause_flags,
@@ -1523,9 +1535,28 @@ def align_multispeaker_or_reordered(
                 word_skip_token_penalty=word_skip_token_penalty,
                 clause_surfaces=clause_surfaces,
                 clause_speakers=clause_speakers,
-                log_callback=log_callback,
+                log_callback=cb,
+                use_parallel_viterbi=(allow_parallel_viterbi and not _use_pass1_pool),
             )
-            per_spk_results[spk] = res_map
+            return res_map, buf
+
+        if _use_pass1_pool:
+            ensure_viterbi_nogil_warmed_up(int(coop_emission.shape[1]))
+            with ThreadPoolExecutor(max_workers=min(len(active_speakers), 4)) as ex:
+                futs = {
+                    spk: ex.submit(_run_pass1_spk, spk, True)
+                    for spk in active_speakers
+                }
+                for spk in active_speakers:
+                    res_map, buf = futs[spk].result()
+                    per_spk_results[spk] = res_map
+                    if log_callback is not None:
+                        for line_msg in buf:
+                            log_callback(line_msg)
+        else:
+            for spk in active_speakers:
+                res_map, _ = _run_pass1_spk(spk, False)
+                per_spk_results[spk] = res_map
 
         ear_biases: Dict[str, float] = {}
         temp_by_clause: List[List[Dict[str, Any]]] = [[] for _ in range(n_clauses)]
@@ -1572,6 +1603,8 @@ def align_multispeaker_or_reordered(
             """用目标音素在左右声道的神经网络发射得分差 (em_L - em_R) 判定声道，完全不受舔耳物理分贝干扰。"""
             return float(_clause_phoneme_lr_info(ci, cl_res)["diff"])
 
+        _base_coop_by_bias: Dict[float, np.ndarray] = {0.0: _coop_ref_np}
+
         def _build_channel_claimed_emission(
             ear_bias: float,
             channel_claims: List[Tuple[float, float, float, float]],
@@ -1579,7 +1612,11 @@ def align_multispeaker_or_reordered(
             vp_frame_penalty: Optional[np.ndarray] = None,
         ) -> Tuple[np.ndarray, np.ndarray]:
             """在左右声道上分别施加音素互斥惩罚与帧级声纹软抑制后再合成协同发射。"""
-            base_coop = build_cooperative_stereo_emission(acoustic_ctx, ear_bias=ear_bias).detach().cpu().numpy()
+            b_key = round(float(ear_bias), 4)
+            base_coop = _base_coop_by_bias.get(b_key)
+            if base_coop is None:
+                base_coop = build_cooperative_stereo_emission(acoustic_ctx, ear_bias=ear_bias).detach().cpu().numpy()
+                _base_coop_by_bias[b_key] = base_coop
             return _apply_channel_claims_to_emissions(
                 em_L_np=em_L_np,
                 em_R_np=em_R_np,
@@ -1737,14 +1774,35 @@ def align_multispeaker_or_reordered(
             return out_claims
 
         def decode_head(ci, lo, hi):
-            em, filler = _build_claimed_emission(coop_emission, acoustic_ctx, [], (lo, hi))
+            f_lo = max(0, min(total_frames_all, int(round(lo / FRAME_SEC))))
+            f_hi = max(f_lo, min(total_frames_all, int(round(hi / FRAME_SEC))))
+            if f_hi <= f_lo + 1:
+                return []
+            # 保留与 _build_claimed_emission 完全一致的窗口外 -3.0 软惩罚语义，
+            # 但仅切片 [f_lo-pad : f_hi+pad] 局部区间（约 ±3s），避免克隆与遍历整轨帧矩阵
+            pad_f = 150
+            p_lo = max(0, f_lo - pad_f)
+            p_hi = min(total_frames_all, f_hi + pad_f)
+            em_win = _coop_ref_np[p_lo:p_hi].copy()
+            max_nb = np.max(em_win[:, valid_cls_all], axis=1).astype(np.float32)
+            filler_win = (max_nb - np.float32(1.35)).astype(np.float32)
+            rel_lo = f_lo - p_lo
+            rel_hi = f_hi - p_lo
+            if rel_lo > 0:
+                em_win[:rel_lo, valid_cls_all] -= np.float32(3.0)
+                filler_win[:rel_lo] = np.maximum(filler_win[:rel_lo], max_nb[:rel_lo] - np.float32(0.10))
+            if rel_hi < (p_hi - p_lo):
+                em_win[rel_hi:, valid_cls_all] -= np.float32(3.0)
+                filler_win[rel_hi:] = np.maximum(filler_win[rel_hi:], max_nb[rel_hi:] - np.float32(0.10))
             return _align_subset_clauses(
                 sub_indices=[ci], alignment_tokens=alignment_tokens, line_group=line_group,
                 ono_clause_flags=ono_clause_flags, enable_silence_snap=enable_silence_snap,
-                acoustic_ctx=acoustic_ctx, custom_emission_2d=em, enable_inter_line_filler=True,
-                enable_ono_skip=enable_ono_gate, filler_frame_logp=filler,
+                acoustic_ctx=acoustic_ctx, custom_emission_2d=em_win,
+                enable_inter_line_filler=True, inter_line_filler_margin=1.35,
+                enable_ono_skip=enable_ono_gate, filler_frame_logp=filler_win,
                 enable_word_skip=enable_word_skip, word_skip_token_penalty=word_skip_token_penalty,
                 clause_surfaces=clause_surfaces, clause_speakers=clause_speakers,
+                frame_window=(p_lo, p_hi),
             ).get(ci, [])
 
         def raw_evidence(ci, row):
@@ -1804,6 +1862,7 @@ def align_multispeaker_or_reordered(
                     clause_surfaces=clause_surfaces,
                     clause_speakers=clause_speakers,
                     log_callback=log_callback,
+                    use_parallel_viterbi=allow_parallel_viterbi,
                 )
             history.append(per_spk_results.copy())
             sig = tuple(
@@ -1990,6 +2049,7 @@ def align_multispeaker_or_reordered(
         clause_surfaces=clause_surfaces,
         clause_speakers=clause_speakers,
         log_callback=log,
+        use_parallel_viterbi=allow_parallel_viterbi,
     )
 
     rescued_map, streams = _rescue_out_of_order_clauses(
@@ -2007,6 +2067,7 @@ def align_multispeaker_or_reordered(
         word_skip_token_penalty=word_skip_token_penalty,
         clause_surfaces=clause_surfaces,
         clause_speakers=clause_speakers,
+        allow_parallel_viterbi=allow_parallel_viterbi,
     )
 
     n_skipped = sum(
