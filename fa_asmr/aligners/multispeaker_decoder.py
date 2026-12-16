@@ -2,7 +2,7 @@
 """FA-ASMR V2 — 多人/乱序专用 Numba Viterbi 解码器（复用统一核心）。"""
 from __future__ import annotations
 
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 import numpy as np
 
@@ -56,6 +56,7 @@ class MultiSpeakerCTCAligner:
         self._last_path: Optional[np.ndarray] = None
         self._last_viterbi_score: float = 0.0
         self._last_hit_mask: Optional[np.ndarray] = None
+        self._last_chosen_alts: List[Dict[str, Any]] = []
 
     def __call__(
         self,
@@ -77,7 +78,9 @@ class MultiSpeakerCTCAligner:
         sep_phoneme_id: Optional[Any] = None,
         phone_continuing_mask: Optional[Any] = None,
         blank_sep_penalty: float = 0.0,
+        alt_branches: Optional[Sequence[Dict[str, Any]]] = None,
     ) -> List[List[TokenSpan]]:
+        chosen_alts: List[Dict[str, Any]] = []
         grouped_spans, path_copy, final_score, hit_mask = _decode_and_group_spans(
             decoder=_viterbi_multispeaker_duration,
             emission=emission,
@@ -110,9 +113,12 @@ class MultiSpeakerCTCAligner:
             sep_phoneme_id=sep_phoneme_id,
             phone_continuing_mask=phone_continuing_mask,
             blank_sep_penalty=blank_sep_penalty,
+            alt_branches=alt_branches,
+            chosen_alts_out=chosen_alts,
             validate_head_shapes=False,
         )
         self._last_path = path_copy
         self._last_viterbi_score = final_score
         self._last_hit_mask = hit_mask
+        self._last_chosen_alts = chosen_alts
         return grouped_spans

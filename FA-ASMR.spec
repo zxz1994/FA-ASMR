@@ -92,6 +92,7 @@ hiddenimports = [
     'fa_asmr.aligners', 'fa_asmr.aligners.align', 'fa_asmr.aligners.align_model',
     'fa_asmr.aligners.align_acoustic', 'fa_asmr.aligners.align_trellis',
     'fa_asmr.aligners.align_post', 'fa_asmr.aligners.align_utils',
+    'fa_asmr.aligners.polyphone_lexicon',
     'fa_asmr.aligners.multispeaker',
     'fa_asmr.aligners.multispeaker_decoder', 'fa_asmr.aligners.multispeaker_acoustic',
     'fa_asmr.aligners.multispeaker_schedule', 'fa_asmr.aligners.multispeaker_post',

@@ -74,6 +74,7 @@ def run_multiperspective_pipeline(
     word_skip_token_penalty: float = 4.8,
     clause_surfaces: Optional[Sequence[str]] = None,
     enable_tail_continuation: bool = True,
+    clause_alt_prons: Optional[Sequence[Sequence[Dict[str, Any]]]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[List[int]], Dict[str, Any]]:
     """执行四步多视角联合对齐，返回原生双视角 flat_A / flat_B 及其元信息。"""
     def log(msg: str) -> None:
@@ -984,6 +985,7 @@ def align_multiperspective_joint(
     word_skip_token_penalty: float = 4.8,
     clause_surfaces: Optional[Sequence[str]] = None,
     enable_tail_continuation: bool = True,
+    clause_alt_prons: Optional[Sequence[Sequence[Dict[str, Any]]]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[List[int]], Dict[str, Any]]:
     """从两个视角的音频文件提取声学上下文（含 STFT 立体声波），并执行四步多视角动态联合对齐。"""
     def log(msg: str) -> None:
@@ -1004,6 +1006,8 @@ def align_multiperspective_joint(
         chunk_frames=int(vram_chunk),
     )
     ctx_A["_stereo_wav"] = stereo_A_np
+    if clause_alt_prons is not None:
+        ctx_A["clause_alt_prons"] = clause_alt_prons
 
     log(f"  🎧 [视角 B 声学提取] {Path(audio_path_B).name}")
     ctx_B = extract_acoustic_context(
@@ -1013,6 +1017,8 @@ def align_multiperspective_joint(
         chunk_frames=int(vram_chunk),
     )
     ctx_B["_stereo_wav"] = stereo_B_np
+    if clause_alt_prons is not None:
+        ctx_B["clause_alt_prons"] = clause_alt_prons
 
     return run_multiperspective_pipeline(
         alignment_tokens=alignment_tokens,

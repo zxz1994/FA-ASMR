@@ -1387,6 +1387,7 @@ def align_multispeaker_or_reordered(
     word_skip_token_penalty: float = 4.8,
     clause_surfaces: Optional[Sequence[str]] = None,
     enable_tail_continuation: bool = True,
+    clause_alt_prons: Optional[Sequence[Sequence[Dict[str, Any]]]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[List[int]]]:
     """多人分链与乱序重排主入口（仅在用户开启多人/乱序模式时调用）。"""
     def log(msg: str):
@@ -1453,6 +1454,7 @@ def align_multispeaker_or_reordered(
             ono_clause_flags=ono_clause_flags,
             log_callback=log_callback,
             diagnostics_out=diagnostics_out,
+            clause_alt_prons=clause_alt_prons,
         )
         return seq_res, [all_clause_indices]
 
@@ -1463,6 +1465,8 @@ def align_multispeaker_or_reordered(
             device=dev,
             chunk_frames=int(vram_chunk),
         )
+    if clause_alt_prons is not None:
+        acoustic_ctx["clause_alt_prons"] = clause_alt_prons
     if isinstance(diagnostics_out, dict):
         diagnostics_out["mono_rms_db"] = acoustic_ctx["mono_rms"]
         diagnostics_out["mono_noise_floor_db"] = acoustic_ctx["mono_floor"]
@@ -1927,6 +1931,11 @@ def align_multispeaker_or_reordered(
         )
         if n_skipped:
             log(f"  ✨ [跳过弧] 解码阶段直接跳过 {n_skipped} 句未发音实词/失配拟声")
+        _chosen_alts_map = acoustic_ctx.get("_chosen_alts_by_clause")
+        if _chosen_alts_map:
+            _alts_list = list(_chosen_alts_map.values())
+            _sample = ", ".join(f"{c['surface']}:{c['primary']}→{c['alt']}" for c in _alts_list[:6])
+            log(f"  🔀 [多读音择优] 音频择优切换 {len(_alts_list)} 处多音字读音（{_sample}）")
 
         if isinstance(diagnostics_out, dict) and _lr_eval_stats:
             _vals = list(_lr_eval_stats.values())

@@ -31,6 +31,7 @@ from fa_asmr.aligners.align_trellis import (
     build_blank_separation_arrays,
     compute_phone_continuing_mask,
 )
+from fa_asmr.aligners.polyphone_lexicon import build_flat_alt_branches
 from fa_asmr.aligners.multispeaker_decoder import MultiSpeakerCTCAligner
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -1068,6 +1069,7 @@ def _align_clauses_with_context(
     log_callback: Optional[Callable[[str], None]] = None,
     enable_blank_separation: bool = True,
     blank_sep_penalty: float = 2.2,
+    sub_clause_indices: Optional[Sequence[int]] = None,
 ) -> List[Dict[str, Any]]:
     """使用预提取的 acoustic_ctx 对给定的 text_tokens 执行全局 CTC 对齐。"""
     tokenizer = acoustic_ctx["tokenizer"]
@@ -1207,6 +1209,18 @@ def _align_clauses_with_context(
                     ignored_classes=ignored_classes,
                 )
 
+    _alt_branches = None
+    _clause_alt_prons = acoustic_ctx.get("clause_alt_prons")
+    if _clause_alt_prons:
+        _alt_branches = build_flat_alt_branches(
+            lines_info=lines,
+            targets=targets,
+            clause_alt_prons=_clause_alt_prons,
+            tokenizer=tokenizer,
+            blank=blank,
+            sub_indices=sub_clause_indices,
+        ) or None
+
     grouped_spans = aligner(
         emission_for_align,
         targets,
@@ -1226,7 +1240,18 @@ def _align_clauses_with_context(
         sep_phoneme_id=sep_phoneme_id,
         phone_continuing_mask=phone_continuing_mask,
         blank_sep_penalty=eff_blank_sep_penalty,
+        alt_branches=_alt_branches,
     )
+    if _alt_branches:
+        # 以「最后一次解码该子句」的结果为准：先清掉本次候选分支的旧记录，再写入本次胜出项，
+        # 避免早期互斥轮次的切读残留在日志/统计里。
+        _chosen_map = acoustic_ctx.setdefault("_chosen_alts_by_clause", {})
+        for _br in _alt_branches:
+            _chosen_map.pop((_br.get("clause_idx"), _br.get("surface", "")), None)
+        for _ca in (getattr(aligner, "_last_chosen_alts", None) or []):
+            _ci_ca = _ca.get("clause_idx")
+            if _ci_ca is not None:
+                _chosen_map[(_ci_ca, _ca.get("surface", ""))] = _ca
 
     mono_rms = acoustic_ctx["mono_rms"]
     mono_floor = acoustic_ctx["mono_floor"]
@@ -1493,6 +1518,7 @@ def _align_subset_clauses(
         log_callback=log_callback,
         enable_blank_separation=enable_blank_separation,
         blank_sep_penalty=blank_sep_penalty,
+        sub_clause_indices=sub_indices,
     )
     grouped = _group_results_by_clause(sub_tokens, sub_res)
     out: Dict[int, List[Dict[str, Any]]] = {}

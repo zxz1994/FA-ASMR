@@ -227,9 +227,11 @@ def _tokenize_for_alignment(
     spk_of_line: Sequence[tuple],
     src_line_nos: Sequence[int],
     script_path: str,
+    ruby_map: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """将注音后的行转为音素 token，切分子句边界并标记易错拟声。"""
     result_list: List[Dict[str, Any]] = []
+    src_line_nos_by_rl: List[int] = []
     src_idx_to_lineno: List[int] = []
     src_idx_to_ann: List[str] = []
 
@@ -249,12 +251,16 @@ def _tokenize_for_alignment(
             if spk_line:
                 for t in toks:
                     t[F.SPK] = spk_line
+            lno_cur = src_line_nos[li] if li < len(src_line_nos) else (li + 1)
             result_list.extend(toks)
+            src_line_nos_by_rl.extend([lno_cur] * len(toks))
             result_list.append({"orig": "\n", "type": 0, "pron": ""})
-            src_idx_to_lineno.append(src_line_nos[li] if li < len(src_line_nos) else (li + 1))
+            src_line_nos_by_rl.append(lno_cur)
+            src_idx_to_lineno.append(lno_cur)
             src_idx_to_ann.append(line.strip())
     if result_list and result_list[-1].get("orig") != "\n":
         result_list.append({"orig": "\n", "type": 0, "pron": ""})
+        src_line_nos_by_rl.append(src_line_nos_by_rl[-1] if src_line_nos_by_rl else 1)
 
     alignment_tokens: List[List[str]] = []
     line_group: List[int] = []
@@ -315,6 +321,17 @@ def _tokenize_for_alignment(
         raise ValueError(
             f"台本未解析出任何可对齐的发音音素 (tokens=0)，请检查台本是否为空或仅含标点/注释: {script_path}"
         )
+    from fa_asmr.aligners.polyphone_lexicon import extract_clause_alt_prons
+    clause_alt_prons = extract_clause_alt_prons(
+        result_list=result_list,
+        token_to_index_map=token_to_index_map,
+        alignment_tokens=alignment_tokens,
+        hn_mod=hn_mod,
+        src_line_nos_by_rl=src_line_nos_by_rl,
+        ruby_map=ruby_map,
+        script_path=script_path,
+    )
+
     return {
         "result_list": result_list,
         "alignment_tokens": alignment_tokens,
@@ -322,6 +339,7 @@ def _tokenize_for_alignment(
         "clause_surfaces": clause_surfaces,
         "ono_clause_flags": ono_clause_flags,
         "clause_speakers": clause_speakers,
+        "clause_alt_prons": clause_alt_prons,
         "token_to_index_map": token_to_index_map,
         "src_idx_to_lineno": src_idx_to_lineno,
         "src_idx_to_ann": src_idx_to_ann,
@@ -767,7 +785,8 @@ def run_pipeline(
         progress_callback and progress_callback(15, "🎵 解析音素与规范化...")
         log("[2/4] 🎵 解析音素与规范化...")
         tok_data = _tokenize_for_alignment(
-            hn, annotated_text, lines, _spk_of_line, _src_line_nos, script_path
+            hn, annotated_text, lines, _spk_of_line, _src_line_nos, script_path,
+            ruby_map=_norm_ruby_map,
         )
         result_list = tok_data["result_list"]
         alignment_tokens = tok_data["alignment_tokens"]
@@ -775,6 +794,7 @@ def run_pipeline(
         clause_surfaces = tok_data["clause_surfaces"]
         ono_clause_flags = tok_data["ono_clause_flags"]
         clause_speakers = tok_data["clause_speakers"]
+        clause_alt_prons = tok_data.get("clause_alt_prons")
         token_to_index_map = tok_data["token_to_index_map"]
         n_tokens = tok_data["n_tokens"]
         log(f"  ✨ 解析完成: {n_tokens} tokens, {len(alignment_tokens)} 行")
@@ -809,6 +829,7 @@ def run_pipeline(
                 enable_ono_gate=enable_ono_gate,
                 log_callback=log,
                 clause_surfaces=clause_surfaces,
+                clause_alt_prons=clause_alt_prons,
             )
         elif enable_multi_order:
             from fa_asmr.aligners.multispeaker import align_multispeaker_or_reordered
@@ -827,6 +848,7 @@ def run_pipeline(
                 log_callback=log,
                 diagnostics_out=_align_diag,
                 clause_surfaces=clause_surfaces,
+                clause_alt_prons=clause_alt_prons,
             )
         else:
             alignment_results = align.align_audio_with_text(
@@ -841,6 +863,7 @@ def run_pipeline(
                 ono_clause_flags=ono_clause_flags,
                 log_callback=log,
                 diagnostics_out=_align_diag,
+                clause_alt_prons=clause_alt_prons,
             )
 
         if not alignment_results:

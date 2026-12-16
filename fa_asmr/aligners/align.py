@@ -37,6 +37,7 @@ from fa_asmr.aligners.align_trellis import (
     build_blank_separation_arrays,
     compute_phone_continuing_mask,
 )
+from fa_asmr.aligners.polyphone_lexicon import build_flat_alt_branches
 logger = logging.getLogger(__name__)
 
 ROOT_DIR = (
@@ -269,6 +270,17 @@ def align_audio_with_text(
                     ignored_classes=ignored_classes,
                 )
 
+    _alt_branches = None
+    _clause_alt_prons = kwargs.get("clause_alt_prons")
+    if _clause_alt_prons and kwargs.get("enable_polyphone_branches", True):
+        _alt_branches = build_flat_alt_branches(
+            lines_info=lines,
+            targets=targets,
+            clause_alt_prons=_clause_alt_prons,
+            tokenizer=tokenizer,
+            blank=blank,
+        ) or None
+
     grouped_spans = aligner(
         emission_for_align,
         targets,
@@ -284,7 +296,12 @@ def align_audio_with_text(
         sep_phoneme_id=sep_phoneme_id,
         phone_continuing_mask=phone_continuing_mask,
         blank_sep_penalty=blank_sep_penalty,
+        alt_branches=_alt_branches,
     )
+    if getattr(aligner, "_last_chosen_alts", None) and log_callback:
+        _chosen = aligner._last_chosen_alts
+        _sample = ", ".join(f"{c['surface']}:{c['primary']}→{c['alt']}" for c in _chosen[:6])
+        log_callback(f"  🔀 [多读音择优] 音频择优切换 {len(_chosen)} 处多音字读音（{_sample}）")
     if n_adj > 0 and log_callback:
         log_callback(
             f"  [声学保护] 首轮全局 CTC 已启用 {n_adj} 处"

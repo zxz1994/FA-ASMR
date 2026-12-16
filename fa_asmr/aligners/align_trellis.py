@@ -234,15 +234,20 @@ if _HAS_NUMBA:
             return False
 
     def _build_unified_viterbi_kernel(use_parallel: bool):
-        """生成统一 Viterbi 内核（单人用 parallel=True，多人/双视角并发用 nogil=True）。"""
+        """生成统一 Viterbi 内核（单人用 parallel=True，多人/双视角并发用 nogil=True）。
+
+        注意：两个闭包共享同一源码行号，若同时启用 cache=True 会落盘到同一个 .nbi/.nbc
+        缓存文件并在混跑 Mode 1 + Mode 2 时触发 ABI 碰撞（0xC0000005）。因此仅对
+        parallel=True 启用磁盘缓存，nogil=True 在进程内实时编译（~0.8s），彻底杜绝碰撞。
+        """
         njit_kwargs = (
             dict(cache=True, fastmath=True, parallel=True)
             if use_parallel
-            else dict(cache=True, fastmath=True, nogil=True)
+            else dict(cache=False, fastmath=True, nogil=True)
         )
 
         @njit(**njit_kwargs)
-        def _viterbi_unified_kernel(
+        def _viterbi_unified_kernel_v4(
             emission: np.ndarray,          # (T, num_classes) float32 log-probabilities
             tokens: np.ndarray,            # (L,) int32 target token sequence
             blank_cost: np.ndarray,        # (L+1,) float32 每个 blank 状态每帧的成本
@@ -264,17 +269,39 @@ if _HAS_NUMBA:
             sep_phoneme_id: np.ndarray = np.empty(0, dtype=np.int32),
             phone_continuing_mask: np.ndarray = np.empty((0, 0), dtype=np.uint8),
             blank_sep_penalty: float = 0.0,
+            alt_labels: np.ndarray = np.empty(0, dtype=np.int32),
+            alt_is_nonblank: np.ndarray = np.empty(0, dtype=np.uint8),
+            alt_state_cost: np.ndarray = np.empty(0, dtype=np.float32),
+            alt_prev1: np.ndarray = np.empty(0, dtype=np.int32),
+            alt_prev2: np.ndarray = np.empty(0, dtype=np.int32),
+            alt_entry_pen: np.ndarray = np.empty(0, dtype=np.float32),
+            alt_tok_ref: np.ndarray = np.empty(0, dtype=np.int32),
+            alt_merge_prev1: np.ndarray = np.empty(0, dtype=np.int32),
+            alt_merge_prev2: np.ndarray = np.empty(0, dtype=np.int32),
         ):
             frames = emission.shape[0]
             token_count = tokens.shape[0]
-            states = token_count * 2 + 1
+            states_main = token_count * 2 + 1
+            n_alt = alt_labels.size
+            has_alt = (
+                n_alt > 0
+                and alt_is_nonblank.size == n_alt
+                and alt_state_cost.size == n_alt
+                and alt_prev1.size == n_alt
+                and alt_prev2.size == n_alt
+                and alt_entry_pen.size == n_alt
+                and alt_tok_ref.size == n_alt
+                and alt_merge_prev1.size == states_main
+                and alt_merge_prev2.size == states_main
+            )
+            states = states_main + n_alt if has_alt else states_main
 
             labels = np.empty(states, dtype=np.int32)
-            state_cost = np.empty(states, dtype=np.float32)
-            state_sub_cost = np.zeros(states, dtype=np.float32)
-            state_is_filler = np.zeros(states, dtype=np.uint8)
-            state_min_sep = np.zeros(states, dtype=np.int32)
-            state_sep_pid = np.full(states, -1, dtype=np.int32)
+            state_cost = np.zeros(states, dtype=np.float32)
+            state_sub_cost = np.zeros(states_main, dtype=np.float32)
+            state_is_filler = np.zeros(states_main, dtype=np.uint8)
+            state_min_sep = np.zeros(states_main, dtype=np.int32)
+            state_sep_pid = np.full(states_main, -1, dtype=np.int32)
 
             has_speech_mask = speech_frame_mask.size > 0
             has_n_pure_penalty = bool(n_pure_token_mask.any()) and n_pure_entry_penalty.size > 0
@@ -289,8 +316,8 @@ if _HAS_NUMBA:
                 and bool(filler_blank_mask.any())
             )
             has_skip = (
-                skip_prev_state.size == states
-                and skip_penalty.size == states
+                skip_prev_state.size == states_main
+                and skip_penalty.size == states_main
                 and bool((skip_prev_state >= 0).any())
             )
             has_blank_sep = (
@@ -305,14 +332,13 @@ if _HAS_NUMBA:
                 and phone_continuing_mask.shape[1] == emission.shape[1]
             )
 
-            for state in range(states):
-                if state % 2 == 0:
-                    blank_idx = state // 2
+            for state in range(states_main):
+                if (state & 1) == 0:
+                    blank_idx = state >> 1
                     labels[state] = blank
                     state_cost[state] = blank_cost[blank_idx]
-                    state_sub_cost[state] = (
-                        subclause_blank_cost[blank_idx] if has_sub_cost else np.float32(0.0)
-                    )
+                    if has_sub_cost:
+                        state_sub_cost[state] = subclause_blank_cost[blank_idx]
                     if has_filler_blank:
                         state_is_filler[state] = filler_blank_mask[blank_idx]
                     if has_blank_sep:
@@ -320,10 +346,13 @@ if _HAS_NUMBA:
                     if has_sep_pid:
                         state_sep_pid[state] = sep_phoneme_id[blank_idx]
                 else:
-                    tok_idx = state // 2
-                    labels[state] = tokens[tok_idx]
-                    state_cost[state] = np.float32(0.0)
-                    state_sub_cost[state] = np.float32(0.0)
+                    labels[state] = tokens[state >> 1]
+
+            if has_alt:
+                for k in range(n_alt):
+                    s_alt = states_main + k
+                    labels[s_alt] = alt_labels[k]
+                    state_cost[s_alt] = alt_state_cost[k]
 
             neg_inf = np.float32(-1.0e30)
             prev_dp = np.full(states, neg_inf, dtype=np.float32)
@@ -332,11 +361,11 @@ if _HAS_NUMBA:
             curr_dur = np.zeros(states, dtype=np.int32)
             prev_clause_gap = np.zeros(states, dtype=np.int32)
             curr_clause_gap = np.zeros(states, dtype=np.int32)
-            prev_sep = np.zeros(states, dtype=np.int32)
-            curr_sep = np.zeros(states, dtype=np.int32)
+            prev_sep = np.zeros(states_main, dtype=np.int32)
+            curr_sep = np.zeros(states_main, dtype=np.int32)
 
-            # 2-bit packed moves: 0 (stay), 1 (s-1 -> s), 2 (s-2 -> s), 3 (skip_prev_state[s] -> s)
-            back = np.zeros(((frames + 3) // 4, states), dtype=np.uint8)
+            # 4-bit packed moves: 0 (stay), 1 (prev1), 2 (prev2), 3 (skip), 4 (merge1), 5 (merge2)
+            back = np.zeros(((frames + 1) // 2, states), dtype=np.uint8)
 
             # Frame 0 初始化
             is_speech_0 = (speech_frame_mask[0] != 0) if has_speech_mask else True
@@ -350,7 +379,7 @@ if _HAS_NUMBA:
             if has_blank_sep:
                 prev_sep[0] = 1
 
-            if states > 1:
+            if states_main > 1:
                 prev_dp[1] = emission[0, labels[1]]
                 if has_ono_scale and ono_token_mask[0]:
                     prev_dp[1] = prev_dp[1] * np.float32(ono_score_scale)
@@ -358,15 +387,36 @@ if _HAS_NUMBA:
                     prev_dp[1] -= n_pure_entry_penalty[0]
                 prev_dur[1] = 1
 
+            if has_alt:
+                for k in range(n_alt):
+                    if alt_is_nonblank[k] != 0 and alt_prev1[k] == 0:
+                        s_alt = states_main + k
+                        prev_dp[s_alt] = emission[0, alt_labels[k]] - alt_entry_pen[k]
+                        prev_dur[s_alt] = 1
+
             sep_pen_f32 = np.float32(blank_sep_penalty)
 
             for t in range(1, frames):
-                max_state = states if has_skip else min(states, 2 * t + 2)
+                max_state = states if (has_skip or has_alt) else min(states, 2 * t + 2)
                 is_speech = (speech_frame_mask[t] != 0) if has_speech_mask else True
                 em_row = emission[t]
 
                 for s in prange(max_state):
-                    is_nonblank = (s % 2) == 1
+                    si = np.int64(s)
+                    is_main = si < states_main
+                    if is_main:
+                        is_nonblank = (si & 1) != 0
+                        tok_i = (si >> 1) if is_nonblank else np.int64(-1)
+                        ent_pen = np.float32(0.0)
+                        ps = si - 1
+                        ps2 = (si - 2) if (si > 1 and is_nonblank and labels[si] != labels[si - 2]) else np.int64(-1)
+                    else:
+                        ak = si - states_main
+                        is_nonblank = alt_is_nonblank[ak] != 0
+                        tok_i = np.int64(alt_tok_ref[ak])
+                        ent_pen = alt_entry_pen[ak]
+                        ps = np.int64(alt_prev1[ak])
+                        ps2 = np.int64(alt_prev2[ak])
                     is_blank = not is_nonblank
 
                     # --- Move 0: 自循环 (s -> s) ---
@@ -375,15 +425,14 @@ if _HAS_NUMBA:
                     best_clause_gap = prev_clause_gap[s]
                     best_head_guard_end = prev_clause_gap[s]
                     best_d = prev_dur[s] + 1
-                    best_sep = prev_sep[s] if has_blank_sep else 0
+                    best_sep = (prev_sep[s] if is_main else 0) if has_blank_sep else 0
 
-                    # --- Move 1: 从上一状态进入 (s-1 -> s) ---
-                    if s > 0:
-                        ps = s - 1
-                        val1 = prev_dp[ps]
-                        if has_n_pure_penalty and is_nonblank and n_pure_token_mask[s // 2]:
+                    # --- Move 1: 从上一状态进入 ---
+                    if ps >= 0:
+                        val1 = prev_dp[ps] - ent_pen
+                        if has_n_pure_penalty and is_nonblank and is_main and n_pure_token_mask[tok_i]:
                             val1 -= n_pure_entry_penalty[t]
-                        if has_blank_sep and is_nonblank:
+                        if has_blank_sep and is_nonblank and ps < states_main:
                             req_sep = state_min_sep[ps]
                             if req_sep > 0:
                                 got_sep = prev_sep[ps]
@@ -393,13 +442,17 @@ if _HAS_NUMBA:
                         m1_head_guard_end = prev_clause_gap[ps]
                         if has_head_token_silence_penalty:
                             if is_blank:
-                                next_token = s // 2
-                                if (next_token < token_count
-                                        and head_token_silence_penalty[next_token] > np.float32(0.0)):
-                                    m1_head_guard_end = head_token_silence_end[t]
+                                if is_main:
+                                    next_token = s >> 1
+                                    if (next_token < token_count
+                                            and head_token_silence_penalty[next_token] > np.float32(0.0)):
+                                        m1_head_guard_end = head_token_silence_end[t]
+                                    else:
+                                        m1_head_guard_end = 0
                                 else:
                                     m1_head_guard_end = 0
-                            elif (head_token_silence_penalty[s // 2] <= np.float32(0.0)
+                            elif (tok_i < 0
+                                  or head_token_silence_penalty[tok_i] <= np.float32(0.0)
                                   or m1_head_guard_end <= t):
                                 m1_head_guard_end = 0
 
@@ -411,20 +464,20 @@ if _HAS_NUMBA:
                             best_head_guard_end = m1_head_guard_end
                             best_sep = 0
 
-                    # --- Move 2: 跳过中间 Blank 进入 (s-2 -> s) ---
-                    if s > 1 and is_nonblank and labels[s] != labels[s - 2]:
-                        ps = s - 2
-                        val2 = prev_dp[ps]
-                        if has_n_pure_penalty and n_pure_token_mask[s // 2]:
+                    # --- Move 2: 跳过中间 Blank 进入 ---
+                    if ps2 >= 0:
+                        val2 = prev_dp[ps2] - ent_pen
+                        if has_n_pure_penalty and is_nonblank and is_main and n_pure_token_mask[tok_i]:
                             val2 -= n_pure_entry_penalty[t]
-                        if has_blank_sep:
+                        if has_blank_sep and is_main:
                             req_sep2 = state_min_sep[s - 1]
                             if req_sep2 > 0:
                                 val2 -= np.float32(req_sep2) * sep_pen_f32
-                        m2_clause_gap = prev_clause_gap[ps]
+                        m2_clause_gap = prev_clause_gap[ps2]
                         m2_head_guard_end = 0
                         if (has_head_token_silence_penalty
-                                and head_token_silence_penalty[s // 2] > np.float32(0.0)):
+                                and tok_i >= 0
+                                and head_token_silence_penalty[tok_i] > np.float32(0.0)):
                             m2_head_guard_end = head_token_silence_end[t]
 
                         if val2 > best_val:
@@ -435,8 +488,8 @@ if _HAS_NUMBA:
                             best_head_guard_end = m2_head_guard_end
                             best_sep = 0
 
-                    # --- Move 3: 易错拟声/未录子句整句跳过弧 (skip_prev_state[s] -> s) ---
-                    if has_skip and is_blank:
+                    # --- Move 3: 易错拟声/未录子句整句跳过弧 ---
+                    if has_skip and is_blank and is_main:
                         ps3 = skip_prev_state[s]
                         if ps3 >= 0:
                             val3 = prev_dp[ps3] - skip_penalty[s]
@@ -446,11 +499,58 @@ if _HAS_NUMBA:
                                 best_d = prev_dur[ps3] + 1
                                 best_clause_gap = prev_clause_gap[ps3]
                                 best_head_guard_end = prev_clause_gap[ps3]
-                                # 跳过前一句意味着前一句并未发声，无需再对其后方施加分隔等待
                                 best_sep = state_min_sep[s] if has_blank_sep else 0
 
+                    # --- Move 4 / 5: 多音字备选读音分支汇合 (支持最多 2 条并行备选) ---
+                    if has_alt and is_main:
+                        pm1 = alt_merge_prev1[s]
+                        if pm1 >= 0:
+                            val4 = prev_dp[pm1]
+                            if has_n_pure_penalty and is_nonblank and n_pure_token_mask[tok_i]:
+                                val4 -= n_pure_entry_penalty[t]
+                            m4_clause_gap = prev_clause_gap[pm1]
+                            m4_head_guard_end = 0
+                            if has_head_token_silence_penalty:
+                                if is_blank:
+                                    next_token = s >> 1
+                                    if (next_token < token_count
+                                            and head_token_silence_penalty[next_token] > np.float32(0.0)):
+                                        m4_head_guard_end = head_token_silence_end[t]
+                                elif tok_i >= 0 and head_token_silence_penalty[tok_i] > np.float32(0.0):
+                                    m4_head_guard_end = head_token_silence_end[t]
+                            if val4 > best_val:
+                                best_val = val4
+                                best_move = 4
+                                best_d = 1
+                                best_clause_gap = m4_clause_gap
+                                best_head_guard_end = m4_head_guard_end
+                                best_sep = 0
+
+                        pm2 = alt_merge_prev2[s]
+                        if pm2 >= 0:
+                            val5 = prev_dp[pm2]
+                            if has_n_pure_penalty and is_nonblank and n_pure_token_mask[tok_i]:
+                                val5 -= n_pure_entry_penalty[t]
+                            m5_clause_gap = prev_clause_gap[pm2]
+                            m5_head_guard_end = 0
+                            if has_head_token_silence_penalty:
+                                if is_blank:
+                                    next_token = s >> 1
+                                    if (next_token < token_count
+                                            and head_token_silence_penalty[next_token] > np.float32(0.0)):
+                                        m5_head_guard_end = head_token_silence_end[t]
+                                elif tok_i >= 0 and head_token_silence_penalty[tok_i] > np.float32(0.0):
+                                    m5_head_guard_end = head_token_silence_end[t]
+                            if val5 > best_val:
+                                best_val = val5
+                                best_move = 5
+                                best_d = 1
+                                best_clause_gap = m5_clause_gap
+                                best_head_guard_end = m5_head_guard_end
+                                best_sep = 0
+
                     # 更新当前帧在 blank 态累积的「有效声学分隔帧数」
-                    if has_blank_sep:
+                    if has_blank_sep and is_main:
                         if is_blank:
                             req_here = state_min_sep[s]
                             if req_here > 0:
@@ -465,7 +565,7 @@ if _HAS_NUMBA:
                             curr_sep[s] = 0
 
                     sub_c = np.float32(0.0)
-                    if is_blank and state_sub_cost[s] > 0.0:
+                    if is_blank and is_main and state_sub_cost[s] > 0.0:
                         if best_d > subclause_blank_free_frames:
                             sub_c = state_sub_cost[s]
 
@@ -474,15 +574,16 @@ if _HAS_NUMBA:
                     )
                     position_c = np.float32(0.0)
                     if (has_head_token_silence_penalty and is_nonblank
+                            and tok_i >= 0
                             and best_head_guard_end > t):
-                        position_c += head_token_silence_penalty[s // 2]
+                        position_c += head_token_silence_penalty[tok_i]
 
                     frame_value = em_row[labels[s]]
-                    if has_filler_blank and is_blank and state_is_filler[s] != 0:
+                    if has_filler_blank and is_blank and is_main and state_is_filler[s] != 0:
                         f_val = filler_frame_logp[t]
                         if f_val > frame_value:
                             frame_value = f_val
-                    if has_ono_scale and is_nonblank and ono_token_mask[s // 2]:
+                    if has_ono_scale and is_nonblank and is_main and ono_token_mask[tok_i]:
                         frame_value = frame_value * np.float32(ono_score_scale)
 
                     curr_dp[s] = best_val + frame_value - c - position_c
@@ -493,14 +594,14 @@ if _HAS_NUMBA:
                         curr_clause_gap[s] = best_clause_gap
 
                     if best_move > 0:
-                        back[t >> 2, s] |= np.uint8(best_move << ((t & 3) << 1))
+                        back[t >> 1, s] |= np.uint8(best_move << ((t & 1) << 2))
 
                 if max_state < states:
                     curr_dp[max_state:states] = neg_inf
                     curr_dur[max_state:states] = 0
                     curr_clause_gap[max_state:states] = 0
-                    if has_blank_sep:
-                        curr_sep[max_state:states] = 0
+                    if has_blank_sep and max_state < states_main:
+                        curr_sep[max_state:states_main] = 0
 
                 prev_dp, curr_dp = curr_dp, prev_dp
                 prev_dur, curr_dur = curr_dur, prev_dur
@@ -509,27 +610,46 @@ if _HAS_NUMBA:
                     prev_sep, curr_sep = curr_sep, prev_sep
 
             # 回溯最优路径
-            final_state = states - 1 if prev_dp[states - 1] >= prev_dp[states - 2] else states - 2
+            final_state = states_main - 1 if prev_dp[states_main - 1] >= prev_dp[states_main - 2] else states_main - 2
+            if has_alt:
+                tc1 = alt_merge_prev1[states_main - 1]
+                if tc1 >= 0 and prev_dp[tc1] > prev_dp[final_state]:
+                    final_state = tc1
+                tc2 = alt_merge_prev2[states_main - 1]
+                if tc2 >= 0 and prev_dp[tc2] > prev_dp[final_state]:
+                    final_state = tc2
+
             path = np.empty(frames, dtype=np.int32)
             path[frames - 1] = final_state
             curr_s = final_state
 
             for t in range(frames - 1, 0, -1):
-                move = (int(back[t >> 2, curr_s]) >> ((t & 3) << 1)) & 3
-                if has_skip and move == 3:
-                    curr_s = int(skip_prev_state[curr_s])
-                    if curr_s < 0:
-                        curr_s = 0
-                else:
-                    if curr_s < move:
-                        curr_s = 0
+                move = (int(back[t >> 1, curr_s]) >> ((t & 1) << 2)) & 0xF
+                if move == 0:
+                    pass
+                elif move == 1:
+                    if curr_s < states_main:
+                        curr_s = curr_s - 1
                     else:
-                        curr_s -= move
+                        curr_s = int(alt_prev1[curr_s - states_main])
+                elif move == 2:
+                    if curr_s < states_main:
+                        curr_s = curr_s - 2
+                    else:
+                        curr_s = int(alt_prev2[curr_s - states_main])
+                elif has_skip and move == 3:
+                    curr_s = int(skip_prev_state[curr_s])
+                elif has_alt and move == 4:
+                    curr_s = int(alt_merge_prev1[curr_s])
+                elif has_alt and move == 5:
+                    curr_s = int(alt_merge_prev2[curr_s])
+                if curr_s < 0:
+                    curr_s = 0
                 path[t - 1] = curr_s
 
             return path, prev_dp[final_state]
 
-        return _viterbi_unified_kernel
+        return _viterbi_unified_kernel_v4
 
     _viterbi_unified_parallel = _build_unified_viterbi_kernel(use_parallel=True)
     _viterbi_unified_nogil = _build_unified_viterbi_kernel(use_parallel=False)
@@ -599,6 +719,8 @@ def _decode_and_group_spans(
     sep_phoneme_id: Optional[Any] = None,
     phone_continuing_mask: Optional[Any] = None,
     blank_sep_penalty: float = 0.0,
+    alt_branches: Optional[Sequence[Dict[str, Any]]] = None,
+    chosen_alts_out: Optional[List[Dict[str, Any]]] = None,
     validate_head_shapes: bool = False,
 ) -> Tuple[List[List[TokenSpan]], np.ndarray, float, np.ndarray]:
     """单人与多人对齐器共用的参数组装、Viterbi 解码与 TokenSpan 回映射。"""
@@ -615,11 +737,13 @@ def _decode_and_group_spans(
         return [[] for _ in targets], np.zeros(0, dtype=np.int32), 0.0, np.zeros(0, dtype=bool)
 
     blank_cost = np.zeros(len(flat_tokens) + 1, dtype=np.float32)
+    tok_intra_cost = np.zeros(len(flat_tokens), dtype=np.float32)
     if intra_blank_penalty > 0:
         cursor = 0
         for line in targets:
             line_len = len(line)
             if line_len >= min_phonemes_for_penalty:
+                tok_intra_cost[cursor:cursor + line_len] = np.float32(intra_blank_penalty)
                 for b_idx in range(cursor + 1, cursor + line_len):
                     if blank_punct_mask is not None and b_idx < len(blank_punct_mask) and blank_punct_mask[b_idx]:
                         blank_cost[b_idx] = 0.0
@@ -743,6 +867,121 @@ def _decode_and_group_spans(
     else:
         cont_mask_arr = np.empty((0, 0), dtype=np.uint8)
 
+    # 构建多音字备选读音并行分支状态数组（每个词跨度支持最多 2 条并行备选，无分支时全为空数组）
+    alt_labels_arr = np.empty(0, dtype=np.int32)
+    alt_is_nb_arr = np.empty(0, dtype=np.uint8)
+    alt_cost_arr = np.empty(0, dtype=np.float32)
+    alt_prev1_arr = np.empty(0, dtype=np.int32)
+    alt_prev2_arr = np.empty(0, dtype=np.int32)
+    alt_entry_pen_arr = np.empty(0, dtype=np.float32)
+    alt_tok_ref_arr = np.empty(0, dtype=np.int32)
+    alt_merge_prev1_arr = np.empty(0, dtype=np.int32)
+    alt_merge_prev2_arr = np.empty(0, dtype=np.int32)
+    compiled_branches: List[Dict[str, Any]] = []
+
+    if alt_branches:
+        n_flat = int(flat_tokens.shape[0])
+        n_classes = int(em_np.shape[1])
+        has_sep_cfg = min_sep_arr.size == (n_flat + 1) and float(blank_sep_penalty) > 0.0
+        a_labels: List[int] = []
+        a_is_nb: List[int] = []
+        a_cost: List[float] = []
+        a_prev1: List[int] = []
+        a_prev2: List[int] = []
+        a_epen: List[float] = []
+        a_tref: List[int] = []
+        a_merge1 = np.full(states_n, -1, dtype=np.int32)
+        a_merge2 = np.full(states_n, -1, dtype=np.int32)
+        # 同一精确区间 (t_st, t_en) 允许挂载最多 2 条备选，但禁止部分重叠区间
+        used_tok_owner: Dict[int, Tuple[int, int]] = {}
+        next_s = states_n
+
+        for br in alt_branches:
+            t_st = int(br["tok_start"])
+            t_en = int(br["tok_end"])
+            a_ids = [int(x) for x in br.get("alt_ids", ()) if 0 <= int(x) < n_classes and int(x) != blank]
+            if not a_ids or t_st < 0 or t_en <= t_st or t_en > n_flat:
+                continue
+            span_key = (t_st, t_en)
+            if any(k in used_tok_owner and used_tok_owner[k] != span_key for k in range(t_st, t_en)):
+                continue
+            exit_b = 2 * t_en
+            if a_merge1[exit_b] >= 0 and a_merge2[exit_b] >= 0:
+                continue
+
+            m_alt = len(a_ids)
+            s_lo = next_s
+            entry_b = 2 * t_st
+            br_intra = float(tok_intra_cost[t_st])
+            br_pen = max(0.0, float(br.get("penalty", 0.0)))
+
+            for j in range(m_alt):
+                s_nb = next_s
+                a_labels.append(a_ids[j])
+                a_is_nb.append(1)
+                a_cost.append(0.0)
+                if j == 0:
+                    a_prev1.append(entry_b)
+                    entry_has_sep = has_sep_cfg and int(min_sep_arr[t_st]) > 0
+                    if t_st > 0 and not entry_has_sep and a_ids[0] != int(flat_tokens[t_st - 1]):
+                        a_prev2.append(2 * t_st - 1)
+                    else:
+                        a_prev2.append(-1)
+                    a_epen.append(br_pen)
+                    a_tref.append(t_st)
+                else:
+                    a_prev1.append(s_nb - 1)
+                    a_prev2.append((s_nb - 2) if a_ids[j] != a_ids[j - 1] else -1)
+                    a_epen.append(0.0)
+                    a_tref.append(-1)
+                next_s += 1
+
+                if j + 1 < m_alt:
+                    a_labels.append(blank)
+                    a_is_nb.append(0)
+                    a_cost.append(br_intra)
+                    a_prev1.append(s_nb)
+                    a_prev2.append(-1)
+                    a_epen.append(0.0)
+                    a_tref.append(-1)
+                    next_s += 1
+
+            s_hi = next_s
+            alt_tail = s_hi - 1
+            if a_merge1[exit_b] < 0:
+                a_merge1[exit_b] = np.int32(alt_tail)
+            else:
+                a_merge2[exit_b] = np.int32(alt_tail)
+            exit_has_sep = has_sep_cfg and int(min_sep_arr[t_en]) > 0
+            if t_en < n_flat and not exit_has_sep and a_ids[-1] != int(flat_tokens[t_en]):
+                exit_nxt = 2 * t_en + 1
+                if a_merge1[exit_nxt] < 0:
+                    a_merge1[exit_nxt] = np.int32(alt_tail)
+                elif a_merge2[exit_nxt] < 0:
+                    a_merge2[exit_nxt] = np.int32(alt_tail)
+
+            for k_u in range(t_st, t_en):
+                used_tok_owner[k_u] = span_key
+            compiled_branches.append({
+                "tok_start": t_st,
+                "tok_end": t_en,
+                "s_lo": s_lo,
+                "s_hi": s_hi,
+                "alt_ids": a_ids,
+                "branch": br,
+            })
+
+        if compiled_branches:
+            alt_labels_arr = np.asarray(a_labels, dtype=np.int32)
+            alt_is_nb_arr = np.asarray(a_is_nb, dtype=np.uint8)
+            alt_cost_arr = np.asarray(a_cost, dtype=np.float32)
+            alt_prev1_arr = np.asarray(a_prev1, dtype=np.int32)
+            alt_prev2_arr = np.asarray(a_prev2, dtype=np.int32)
+            alt_entry_pen_arr = np.asarray(a_epen, dtype=np.float32)
+            alt_tok_ref_arr = np.asarray(a_tref, dtype=np.int32)
+            alt_merge_prev1_arr = a_merge1
+            alt_merge_prev2_arr = a_merge2
+
     decoder_kwargs = dict(
         blank_cost=blank_cost,
         speech_frame_mask=sp_mask,
@@ -763,6 +1002,15 @@ def _decode_and_group_spans(
         sep_phoneme_id=sep_pid_arr,
         phone_continuing_mask=cont_mask_arr,
         blank_sep_penalty=np.float32(blank_sep_penalty),
+        alt_labels=alt_labels_arr,
+        alt_is_nonblank=alt_is_nb_arr,
+        alt_state_cost=alt_cost_arr,
+        alt_prev1=alt_prev1_arr,
+        alt_prev2=alt_prev2_arr,
+        alt_entry_pen=alt_entry_pen_arr,
+        alt_tok_ref=alt_tok_ref_arr,
+        alt_merge_prev1=alt_merge_prev1_arr,
+        alt_merge_prev2=alt_merge_prev2_arr,
     )
 
     path, final_score = _run_decoder(decoder, em_np, flat_tokens, decoder_kwargs)
@@ -770,24 +1018,93 @@ def _decode_and_group_spans(
     grouped_spans: List[List[TokenSpan]] = []
     token_cursor = 0
     total_tokens = flat_tokens.shape[0]
-    wanted = 2 * np.arange(total_tokens, dtype=np.int64) + 1
-    sorted_path = np.sort(path)
-    lo = np.searchsorted(sorted_path, wanted, side="left")
-    hi = np.searchsorted(sorted_path, wanted, side="right")
-    hit_mask = hi > lo
+    has_alt_visited = bool(compiled_branches) and bool(np.any(path >= states_n))
+
+    if has_alt_visited:
+        # 存在分支跳转时 path 非全局单调，不可用 np.sort(path) 求帧下标；
+        # 按真实帧下标直接统计各主非空音素状态的首末帧。
+        lo = np.zeros(total_tokens, dtype=np.int64)
+        hi = np.zeros(total_tokens, dtype=np.int64)
+        hit_mask = np.zeros(total_tokens, dtype=bool)
+        main_frames = np.flatnonzero(path < states_n)
+        main_states = path[main_frames]
+        nb_sel = (main_states & 1) == 1
+        main_nb_frames = main_frames[nb_sel]
+        if main_nb_frames.size > 0:
+            main_toks = main_states[nb_sel] >> 1
+            hi[main_toks] = main_nb_frames + 1
+            lo[main_toks[::-1]] = main_nb_frames[::-1]
+            hit_mask[main_toks] = True
+        sorted_path = None
+    else:
+        wanted = 2 * np.arange(total_tokens, dtype=np.int64) + 1
+        sorted_path = np.sort(path)
+        lo = np.searchsorted(sorted_path, wanted, side="left")
+        hi = np.searchsorted(sorted_path, wanted, side="right")
+        hit_mask = hi > lo
+        main_frames = None
+        main_states = None
+
+    # 若备选读音分支胜出，将分支真实帧范围与声学得分等比例回映射到对应主 token 槽位
+    alt_tok_override: Dict[int, Tuple[int, int, float]] = {}
+    if has_alt_visited:
+        for cb in compiled_branches:
+            s_lo = cb["s_lo"]
+            s_hi = cb["s_hi"]
+            hit_frames = np.flatnonzero((path >= s_lo) & (path < s_hi))
+            if hit_frames.size == 0:
+                continue
+            nb_mask = alt_is_nb_arr[path[hit_frames] - states_n] != 0
+            nb_frames = hit_frames[nb_mask]
+            if nb_frames.size == 0:
+                continue
+            f_st = int(nb_frames[0])
+            f_en = int(nb_frames[-1]) + 1
+            frame_lbls = alt_labels_arr[path[nb_frames] - states_n]
+            avg_sc = float(np.mean(em_np[nb_frames, frame_lbls]))
+            t_st = cb["tok_start"]
+            t_en = cb["tok_end"]
+            n_prim = t_en - t_st
+            span_len = max(1, f_en - f_st)
+            for k in range(n_prim):
+                sk = f_st + (k * span_len) // n_prim
+                ek = f_st + ((k + 1) * span_len) // n_prim
+                if ek <= sk:
+                    ek = min(em_np.shape[0], sk + 1)
+                alt_tok_override[t_st + k] = (int(sk), int(ek), avg_sc)
+            hit_mask[t_st:t_en] = True
+            if chosen_alts_out is not None and not cb["branch"].get("is_alias", False):
+                br_meta = cb["branch"]
+                chosen_alts_out.append({
+                    "clause_idx": br_meta.get("clause_idx"),
+                    "surface": br_meta.get("surface", ""),
+                    "primary": br_meta.get("primary", ""),
+                    "alt": br_meta.get("alt", ""),
+                    "start_frame": f_st,
+                    "end_frame": f_en,
+                    "score": avg_sc,
+                })
 
     for line in targets:
         line_spans = []
         for tok in line:
             state_idx = 2 * token_cursor + 1
-            if hit_mask[token_cursor]:
+            if token_cursor in alt_tok_override:
+                st, en, avg_score = alt_tok_override[token_cursor]
+            elif hit_mask[token_cursor]:
                 st = int(lo[token_cursor])
                 en = int(hi[token_cursor])
                 avg_score = float(np.mean(em_np[st:en, tok]))
             else:
-                pos = int(np.searchsorted(sorted_path, state_idx, side="left"))
-                st = pos if pos < len(sorted_path) else 0
-                en = st + 1
+                if has_alt_visited and main_states is not None and main_states.size > 0:
+                    pos = int(np.searchsorted(main_states, state_idx, side="left"))
+                    st = int(main_frames[pos]) if pos < len(main_frames) else 0
+                elif sorted_path is not None:
+                    pos = int(np.searchsorted(sorted_path, state_idx, side="left"))
+                    st = pos if pos < len(sorted_path) else 0
+                else:
+                    st = 0
+                en = min(em_np.shape[0], st + 1)
                 avg_score = float(em_np[st, tok])
             line_spans.append(TokenSpan(token=int(tok), start=st, end=en, score=avg_score))
             token_cursor += 1
@@ -839,6 +1156,7 @@ class ConstrainedCTCAligner:
         self._last_path: Optional[np.ndarray] = None
         self._last_viterbi_score: float = 0.0
         self._last_hit_mask: Optional[np.ndarray] = None
+        self._last_chosen_alts: List[Dict[str, Any]] = []
 
     def __call__(
         self,
@@ -860,8 +1178,10 @@ class ConstrainedCTCAligner:
         sep_phoneme_id: Optional[Any] = None,
         phone_continuing_mask: Optional[Any] = None,
         blank_sep_penalty: float = 0.0,
+        alt_branches: Optional[Sequence[Dict[str, Any]]] = None,
     ) -> List[List[TokenSpan]]:
         """执行分类约束全局对齐 返回与 torchaudio aligner 一致的 List[List[TokenSpan]]."""
+        chosen_alts: List[Dict[str, Any]] = []
         grouped_spans, path_copy, final_score, hit_mask = _decode_and_group_spans(
             decoder=_viterbi_phoneme_category_duration,
             emission=emission,
@@ -894,9 +1214,12 @@ class ConstrainedCTCAligner:
             sep_phoneme_id=sep_phoneme_id,
             phone_continuing_mask=phone_continuing_mask,
             blank_sep_penalty=blank_sep_penalty,
+            alt_branches=alt_branches,
+            chosen_alts_out=chosen_alts,
             validate_head_shapes=True,
         )
         self._last_path = path_copy
         self._last_viterbi_score = final_score
         self._last_hit_mask = hit_mask
+        self._last_chosen_alts = chosen_alts
         return grouped_spans
