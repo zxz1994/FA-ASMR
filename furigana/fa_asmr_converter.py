@@ -18,6 +18,7 @@ import os
 import glob
 import json
 import logging
+import re
 import contextlib
 import unicodedata
 from collections import defaultdict, deque
@@ -350,10 +351,14 @@ class RubyAnnotator:
     def _load_overrides():
         base_dir = os.path.dirname(os.path.abspath(__file__))
         json_path = os.path.join(base_dir, "overrides.json")
-        # 仅保留 json 中不存在的兜底项（原先这里还有 6 个词 + 1 条短语与 json
-        # 完全同值，属重复维护：改了不生效，容易误导）。
+        # 仅保留 json 中不存在的兜底项。
+        # 注意：绝不收录单字键（如 "搾": "しぼ" 会把 搾乳(さくにゅー) 劈成 {搾|しぼ}{乳|にゅー}），
+        # 仅对 UniDic 实测误读的动词屈折形（搾る→シメル）做多字词级修正。
         words = {
-            "搾": "しぼ",
+            "搾る": "しぼる",
+            "搾っ": "しぼっ",
+            "搾ら": "しぼら",
+            "搾れ": "しぼれ",
         }
         phrases = {}
         load_warning = None
@@ -390,20 +395,40 @@ class RubyAnnotator:
     }
 
     @classmethod
+    def _build_verified_override_pattern(cls):
+        """合并 phrases 与 words，按最长优先构建单遍匹配正则与替换表。
+
+        单遍最长优先彻底杜绝两类历史 Bug：
+          1) 短词抢先替换破坏长词（如 開帳 先把 御開帳 改成 御{開帳|...}）；
+          2) words 与 phrases 重叠产生双层嵌套花括号（如 風魔法 -> {{風|かぜ}{魔法|まほー}|かぜまほー}）；
+          3) 单字词在分词前劈裂复合词（单字 words 不参与预替换）。
+        """
+        repl_map = {}
+        for surf, read in cls._VERIFIED_OVERRIDES.items():
+            if surf and read and len(surf) >= 2:
+                repl_map[surf] = "{%s|%s}" % (surf, read)
+        # phrases 优先级高于 words（结构更细，如 {風|かぜ}{魔法|まほー}）
+        for phrase, ruby in cls._VERIFIED_PHRASE_OVERRIDES.items():
+            if phrase and ruby and len(phrase) >= 2:
+                repl_map[phrase] = ruby
+        if not repl_map:
+            return None, repl_map
+        keys_sorted = sorted(repl_map.keys(), key=len, reverse=True)
+        pat = re.compile("|".join(re.escape(k) for k in keys_sorted))
+        return pat, repl_map
+
+    @classmethod
     def _apply_verified_overrides(cls, text: str) -> str:
-        """在注音前, 把人工确认过的 UniDic 字典数据错整体预注音, 由 _annotate_mixed 原样保留。"""
+        """在注音前, 把人工确认过的 UniDic 字典数据错按最长优先单遍预注音, 绝不嵌套已有 {…|…}。"""
+        pat, repl_map = cls._build_verified_override_pattern()
+        if pat is None:
+            return text
         out = []
         for part in cls._split_ruby(text):
             if cls._is_ruby_span(part):
                 out.append(part)
                 continue
-            for surf, read in cls._VERIFIED_OVERRIDES.items():
-                if surf in part:
-                    part = part.replace(surf, "{%s|%s}" % (surf, read))
-            for phrase, ruby in cls._VERIFIED_PHRASE_OVERRIDES.items():
-                if phrase in part:
-                    part = part.replace(phrase, ruby)
-            out.append(part)
+            out.append(pat.sub(lambda m: repl_map[m.group(0)], part))
         return "".join(out)
 
     # ── 注音核心 ────────────────────────────────
@@ -436,11 +461,18 @@ class RubyAnnotator:
         # 已验证修正: 覆盖人工确认过的 UniDic 字典数据错 (整词/词组级)
         text = self._apply_verified_overrides(text)
 
+        # 记录注音前已显式存在的 {surface|reading}（包括台本原作者手写与 verified_overrides），
+        # 防止 yomikata 异读层覆盖掉已有显式注音。
+        protected_occ = self._collect_ruby_occurrences(text)
         # 按已有 ruby 标记分段, 只对非 ruby 片段注音
         result = self._annotate_mixed(text)
         # 孤立的 ASR word timestamp 没有可供 dBert 消歧的句子上下文。
         # 调用方可关闭该层；默认值保持现有台本流程的行为。
-        return self._apply_yomikata(text, result) if use_yomikata else result
+        return (
+            self._apply_yomikata(text, result, protected_occurrences=protected_occ)
+            if use_yomikata
+            else result
+        )
 
     def _strip_inline_reading_suffixes(self, text: str) -> str:
         """Remove unmarked kana suffixes that repeat a kanji token's reading.
@@ -541,9 +573,62 @@ class RubyAnnotator:
 
     # ── yomikata 异读词消歧层 (模型驱动, 不手写词典) ──────────
 
-    def _apply_yomikata(self, text: str, ruby: str) -> str:
+    @classmethod
+    def _collect_ruby_occurrences(cls, text: str) -> "set[tuple[str, int]]":
+        """收集 text 中所有已有 {surface|reading} 对应的 (surface, 出现序号)。
+
+        按纯文本视角统计同一 surface 的出现次序，用于保护原作者手写或
+        verified_overrides 注入的注音不被后续 yomikata 覆盖。
+        """
+        protected: "set[tuple[str, int]]" = set()
+        if "{" not in text:
+            return protected
+        # 先提取已有 ruby 片段及其在纯文本中的起止位置
+        plain_parts = []
+        ruby_spans = []  # (plain_start, plain_end, surf)
+        cur = 0
+        for part in cls._split_ruby(text):
+            if cls._is_ruby_span(part):
+                surf = part[1:-1].split("|", 1)[0]
+                ruby_spans.append((cur, cur + len(surf), surf))
+                plain_parts.append(surf)
+                cur += len(surf)
+            else:
+                plain_parts.append(part)
+                cur += len(part)
+        if not ruby_spans:
+            return protected
+        plain = "".join(plain_parts)
+        for p_st, _p_en, surf in ruby_spans:
+            if not surf:
+                continue
+            # 计算该 surface 在纯文本中第几次出现
+            occ = 0
+            pos = 0
+            while True:
+                idx = plain.find(surf, pos)
+                if idx == -1 or idx >= p_st:
+                    break
+                occ += 1
+                pos = idx + len(surf)
+            protected.add((surf, occ))
+        return protected
+
+    _YOMI_LONG_O_RE = re.compile(r"([おこごそぞとどのほぼぽもよろょ])う")
+    _YOMI_LONG_U_RE = re.compile(r"([うくぐすずつづぬふぶぷむゆるゅ])う")
+
+    @classmethod
+    def _to_pron_long_vowels(cls, surface: str, reading: str) -> str:
+        """将纯汉字词的 yomikata 假名形长音（おう/ゅう 等）转为发音形 ー，避免拆出多余 う。"""
+        if not reading or any(cls._is_kana(ch) for ch in surface):
+            return reading
+        r = cls._YOMI_LONG_O_RE.sub(r"\1ー", reading)
+        r = cls._YOMI_LONG_U_RE.sub(r"\1ー", r)
+        return r
+
+    def _apply_yomikata(self, text: str, ruby: str, protected_occurrences=None) -> str:
         """用 yomikata (dBert) 对异读词做上下文消歧, 仅覆盖对应 {surface|...} 片段的读音。
-        其余词完全保留 UniDic/pykakasi 的注音, 不污染。"""
+        其余词与已有显式注音完全保留, 不污染。"""
         hetero = self._get_heteronyms()
         plain = self._strip_ruby(text)
         # 无任意异读词则跳过模型调用
@@ -561,7 +646,7 @@ class RubyAnnotator:
         pairs = self._extract_yomi_pairs(yomi)
         if not pairs:
             return ruby
-        return self._merge_yomi(ruby, pairs)
+        return self._merge_yomi(ruby, pairs, protected_occurrences=protected_occurrences)
 
     def _get_yomikata(self):
         """懒加载 yomikata dBert；加载失败时明确终止，禁止静默回退。"""
@@ -734,20 +819,17 @@ class RubyAnnotator:
         return ''.join(out)
 
     @classmethod
-    def _merge_yomi(cls, ruby: str, pairs):
+    def _merge_yomi(cls, ruby: str, pairs, protected_occurrences=None):
         """按 surface 把 yomikata 的读音覆盖进 UniDic 的 {surface|...} 片段。
         用 per-surface 队列, 同词多次出现依次消费, 未在 ruby 中出现则忽略 (不污染)。
-
-        长音写法保护: dBert 输出的是「假名形」(今日→きょう), 而 UniDic 输出
-        「发音形」(今日→きょー)。二者只是书写差异, 但下游 sylla_split 会把 ー
-        并入前一音节 (きょー→[kyooooo] 1 个 token), 而假名形会拆出独立的 う
-        (きょう→[kyo, u] 2 个 token), 凭空多一个虚假音素, 拉伸强制对齐。
-        故当两者仅相差长音写法时, 保留 UniDic 的发音形; 只有 dBert 给出的是
-        真正的异读消歧 (如 身体 しんたい→からだ) 才采用 dBert 的读音。
+        已受保护（原作者手写或 verified_overrides 预注入）的片段绝不覆盖；
+        采纳 yomikata 异读时自动转为发音形长音（おう/ゅう → ー）。
         """
         q = defaultdict(deque)
         for surf, read in pairs:
             q[surf].append(read)
+        seen_counts = defaultdict(int)
+        prot = protected_occurrences or set()
         out = []
         i, n = 0, len(ruby)
         while i < n:
@@ -759,14 +841,18 @@ class RubyAnnotator:
                 inner = ruby[i + 1:j]
                 if '|' in inner:
                     surf, uni_read = inner.split('|', 1)
+                    occ = seen_counts[surf]
+                    seen_counts[surf] = occ + 1
                     dq = q.get(surf)
                     if dq:
                         yomi_read = dq.popleft()
-                        # 仅书写差异 → 保留 UniDic 发音形
-                        if cls._expand_macron(uni_read) == yomi_read:
+                        if (surf, occ) in prot:
+                            out.append(ruby[i:j + 1])
+                        elif cls._expand_macron(uni_read) == yomi_read:
                             out.append(ruby[i:j + 1])
                         else:
-                            out.append('{%s|%s}' % (surf, yomi_read))
+                            norm_yomi = cls._to_pron_long_vowels(surf, yomi_read)
+                            out.append('{%s|%s}' % (surf, norm_yomi))
                     else:
                         out.append(ruby[i:j + 1])
                 else:
@@ -842,6 +928,38 @@ class RubyAnnotator:
 
             # 获取读音
             reading = self._get_fugashi_reading(word)
+            # 2 字「单汉字 + っ/ッ」异常动词猜词修复：
+            # 如 固っ 被 UniDic 整体切成 2 字动词(lemma='固まる', 读音 'カタマッ')，
+            # 凭空多出原文不存在的送假名 'ま'；若该汉字+い是完整形容词(固い→かたい)，
+            # 则按形容词感叹词干还原为 {固|かた}っ。
+            if (
+                reading is not None
+                and len(surface) == 2
+                and self._has_kanji(surface[0])
+                and surface[1] in ("っ", "ッ")
+            ):
+                lemma = getattr(getattr(word, "feature", None), "lemma", None) or ""
+                if len(lemma) >= 3 and lemma[0] == surface[0]:
+                    adj_stem = self._probe_adj_stem(surface[0])
+                    if adj_stem is not None:
+                        output_parts.append(self._format_ruby(surface[0], adj_stem) + surface[1])
+                        pos = start + len(surface)
+                        continue
+
+            # ASMR 延音/促音断词还原：
+            #   1) 汉字 + [ー～〜~]+ + 假名（如 固～くして / 固ーくして / 気持ち良～く / 長～い）：
+            #      去掉中间延音符送入 UniDic 试探，还原完整形容词/动词/副词词干读音；
+            #   2) 孤立单汉字 + っ（如 固っ！ / 深っ！ / 聞かっ / 聞っ）：
+            #      先试探形容词词干（汉字+い），再试探动词连用/未然词干，修正 UniDic 误取词典形/古语形。
+            if reading is not None and len(surface) == 1 and self._has_kanji(surface):
+                repaired = self._repair_asmr_broken_stem(text, start, surface, word, reading)
+                if repaired is not None:
+                    reading = repaired
+                elif surface == "何" and reading == "ナン":
+                    fixed_nani = self._fix_nani_reading(text, start + len(surface))
+                    if fixed_nani is not None:
+                        reading = fixed_nani
+
             # 代词默认读法覆盖(词级, 不误伤复合词: 私生活/私事 等 surface≠'私' 不命中)
             if reading is not None and surface in self._PRONOUN_OVERRIDES:
                 reading = self._PRONOUN_OVERRIDES[surface]
@@ -896,14 +1014,18 @@ class RubyAnnotator:
         try:
             feat = word.feature
             # pron=表层发音 (开い→ヒライ), lForm=词典形 (开い→ヒラク)
+            # UniDic 未知字段会返回字面 '*' 或 'None'，必须排除以防泄露进对齐标签
+            def _valid_val(v):
+                return bool(v) and v != '*' and v != 'None'
+
             pron = getattr(feat, 'pron', None)
             kana = getattr(feat, 'kana', None)
-            if pron:
-                return self._restore_yotsugana(pron, kana or '')
+            if _valid_val(pron):
+                return self._restore_yotsugana(pron, kana if _valid_val(kana) else '')
             lform = getattr(feat, 'lForm', None)
-            if lform:
+            if _valid_val(lform):
                 return lform
-            if kana:
+            if _valid_val(kana):
                 return kana
         except Exception as e:
             logger.warning("[RubyAnnotator] 提取 fugashi feature 属性失败 (%r): %s: %s", getattr(word, 'surface', ''), type(e).__name__, e)
@@ -942,7 +1064,129 @@ class RubyAnnotator:
         "髪": "かみ", "首": "くび", "腕": "うで", "足": "あし",
         "手": "て", "目": "め", "顔": "かお", "指": "ゆび",
         "胸": "むね", "腰": "こし", "尻": "しり", "喉": "のど",
+        "声": "こえ",
     }
+
+    _PROLONG_CHARS = frozenset("ー～〜~")
+
+    def _repair_asmr_broken_stem(self, text: str, start: int, surface: str, word, reading_kata: str) -> "str | None":
+        """修复 ASMR 台本中延音符/促音插在汉字与送假名之间导致的 UniDic 断词错读。"""
+        if self._tagger is None or surface in self._READING_FIX or surface in self._PRONOUN_OVERRIDES:
+            return None
+        end = start + len(surface)
+        if end >= len(text):
+            return None
+
+        # ── 情况 1：汉字 + [ー～〜~]+ + 平假名（如 固～くして / 固ーくして / 長～い）──
+        if text[end] in self._PROLONG_CHARS:
+            j = end
+            while j < len(text) and text[j] in self._PROLONG_CHARS:
+                j += 1
+            k = j
+            while k < len(text) and 0x3041 <= ord(text[k]) <= 0x3096 and (k - j) < 5:
+                k += 1
+            if k > j:
+                tail_hira = text[j:k]
+                try:
+                    probe_words = list(self._tagger(surface + tail_hira))
+                except Exception:
+                    probe_words = []
+                if probe_words:
+                    pw0 = probe_words[0]
+                    psurf = pw0.surface
+                    ppos = getattr(getattr(pw0, "feature", None), "pos1", None)
+                    pread = self._get_fugashi_reading(pw0)
+                    if (
+                        pread
+                        and psurf.startswith(surface)
+                        and len(psurf) > 1
+                        and ppos in ("形容詞", "動詞", "副詞")
+                    ):
+                        okuri_hira = psurf[1:]
+                        pread_hira = self._kata_to_hira(pread)
+                        if pread_hira.endswith(okuri_hira) and len(pread_hira) > len(okuri_hira):
+                            return pread_hira[:-len(okuri_hira)]
+
+        # ── 情况 2：单汉字紧跟 っ/ッ 或 假名+っ（如 固っ！ / 深っ！ / 聞かっ / 聞っ）──
+        nxt = text[end]
+        feat = getattr(word, "feature", None)
+        pos1 = getattr(feat, "pos1", None)
+        if nxt in ("っ", "ッ"):
+            # 2a) 形容词感叹词干（固っ→かた、深っ→ふか、熱っ→あつ、痛っ→いた、重っ→おも）
+            adj_stem = self._probe_adj_stem(surface)
+            if adj_stem is not None:
+                return adj_stem
+            # 2b) 动词词干被 っ 截断导致 UniDic 返回终结形（如 聞っ→きく 应为 き）
+            if pos1 == "動詞":
+                rh = self._kata_to_hira(reading_kata)
+                if len(rh) >= 2 and rh[-1] in "うくぐすずつぬぶむる":
+                    try:
+                        v_words = list(self._tagger(surface + "く"))
+                    except Exception:
+                        v_words = []
+                    if len(v_words) == 1 and getattr(getattr(v_words[0], "feature", None), "pos1", None) == "動詞":
+                        vr = self._get_fugashi_reading(v_words[0])
+                        if vr:
+                            vr_h = self._kata_to_hira(vr)
+                            if vr_h == rh and vr_h.endswith("く") and len(vr_h) >= 2:
+                                return vr_h[:-1]
+        elif (
+            0x3041 <= ord(nxt) <= 0x3096
+            and end + 1 < len(text)
+            and text[end + 1] in ("っ", "ッ")
+            and pos1 == "動詞"
+        ):
+            # 2c) 动词未然/连用形被 っ 截断（如 聞かっ→{聞|きく}かっ，补 ない 试探 聞かない → き）
+            try:
+                v_words = list(self._tagger(surface + nxt + "ない"))
+            except Exception:
+                v_words = []
+            if v_words and v_words[0].surface == (surface + nxt):
+                vr = self._get_fugashi_reading(v_words[0])
+                if vr:
+                    vr_h = self._kata_to_hira(vr)
+                    if vr_h.endswith(nxt) and len(vr_h) > 1:
+                        return vr_h[:-1]
+
+        return None
+
+    def _probe_adj_stem(self, kanji_char: str) -> "str | None":
+        """试探「单汉字+い」是否为标准形容词，若是则返回其平假名词干（如 固→かた、深→ふか）。"""
+        if self._tagger is None:
+            return None
+        try:
+            adj_words = list(self._tagger(kanji_char + "い"))
+        except Exception:
+            return None
+        if len(adj_words) == 1:
+            aw = adj_words[0]
+            apos = getattr(getattr(aw, "feature", None), "pos1", None)
+            aread = self._get_fugashi_reading(aw)
+            if apos == "形容詞" and aread:
+                aread_hira = self._kata_to_hira(aread)
+                if aread_hira.endswith("い") and len(aread_hira) >= 2:
+                    return aread_hira[:-1]
+        return None
+
+    _NANI_PUNCT_FOLLOW = frozenset("。、！？?!…♡♥♪～〜~ー・　 「」『』（）()—―.,\n\t")
+    _NANI_UNAMBIGUOUS_PREFIXES = (
+        "を", "が", "に", "へ",
+        "より", "ほど", "やら", "こそ",
+        "それ", "これ", "あれ",
+        "して", "した", "しよ", "しな", "しま", "しろ", "する", "され", "せる", "せよ",
+        "言", "見", "食", "考", "飲", "聞", "思", "知", "持", "買", "起", "遊",
+        "隠", "企", "書", "話", "読", "笑", "怖", "気",
+    )
+
+    @classmethod
+    def _fix_nani_reading(cls, text: str, end: int) -> "str | None":
+        """修正 UniDic 把所有「何」一刀切读成 ナン 的错误：仅在日语固定读 なに 的语境下改回 ナニ。"""
+        rest = text[end:]
+        if not rest or rest[0] in cls._NANI_PUNCT_FOLLOW:
+            return "ナニ"
+        if rest.startswith(cls._NANI_UNAMBIGUOUS_PREFIXES):
+            return "ナニ"
+        return None
 
     def _apply_reading_fix(self, surface: str, reading_hira: str) -> str:
         """按表修正已知的 UniDic 读音错误 (仅精确匹配 surface)"""

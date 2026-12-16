@@ -235,7 +235,8 @@ def _tokenize_for_alignment(
 
     for li, line in enumerate(annotated_text.splitlines(keepends=True)):
         if line.strip():
-            toks = hn_mod.process_haruhi_line(line, "auto", 0, 1)
+            # 日语台本主链路固定按 jaen 解析，防止未注音/字典外纯汉字短行误跌入中文拼音 zhen
+            toks = hn_mod.process_haruhi_line(line, "jaen", 0, 1)
             counts, heads = _line_kana_counts(line, toks)
             base_idx = len(result_list)
             for t, n, h in zip(toks, counts, heads):

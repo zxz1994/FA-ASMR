@@ -86,6 +86,14 @@ _ruby_annotator = None
 _ruby_annotator_warned = False
 def _get_ruby_annotator():
     global _ruby_annotator, _ruby_annotator_warned
+    # 优先复用 fa_asmr.pipeline.ruby 已加载的单例，避免重复实例化第二份 UniDic
+    try:
+        import fa_asmr.pipeline.ruby as _ruby_mod
+        shared = getattr(_ruby_mod, "_RUBY_ANNOTATOR", None)
+        if shared is not None:
+            return shared
+    except Exception:
+        pass
     if _ruby_annotator is not None:
         return _ruby_annotator or None
     try:
@@ -343,17 +351,21 @@ def number_to_english(number_str):
     return tail_pron
 
 def number_to_japanese(number_str):
-    """将数字字符串转换为日语罗马音（≤3位语义数值读，≥4位逐位读）"""
+    """将数字字符串转换为日语罗马音（1~9999 语义数值读，含前导零或 ≥5 位逐位读，10000 的整数倍读 man）。"""
     digit_map = {'0': 'zero', '1': 'ichi', '2': 'ni', '3': 'san',
                  '4': 'yon', '5': 'go', '6': 'roku', '7': 'nana',
                  '8': 'hachi', '9': 'kyuu'}
+    raw_s = str(number_str).strip()
     try:
-        if '.' in number_str:
-            int_part, dec_part = number_str.split('.', 1)
+        if '.' in raw_s:
+            int_part, dec_part = raw_s.split('.', 1)
             int_str = number_to_japanese(int_part.lstrip('0') or '0')
             dec_str = 'ten' + ''.join(digit_map.get(d, '') for d in dec_part)
             return int_str + dec_str
-        num = int(number_str)
+        # 带前导零的多位编号（如 0120）按逐位读
+        if len(raw_s) >= 2 and raw_s.startswith('0') and raw_s.isdigit():
+            return ''.join(digit_map[d] for d in raw_s)
+        num = int(raw_s)
     except ValueError:
         logger.warning('Unable to process number "%s"...', number_str)
         return tail_pron
@@ -361,34 +373,42 @@ def number_to_japanese(number_str):
     if num < 0:
         return 'mainasu' + number_to_japanese(str(abs(num)))
 
-    digits_str = str(num)
-    if len(digits_str) >= 4:
-        # 逐位读
-        return ''.join(digit_map[d] for d in digits_str)
-
-    # ≤3位：语义数值读
-    n = num
-    if n == 0:
+    if num == 0:
         return 'zero'
 
+    # 整万读法（如 10000→ichiman, 50000→goman）
+    if num >= 10000 and num <= 99990000 and num % 10000 == 0:
+        man_unit = num // 10000
+        if man_unit <= 9999:
+            return number_to_japanese(str(man_unit)) + 'man'
+
+    digits_str = str(num)
+    if len(digits_str) >= 5:
+        # 5 位及以上非整万编号逐位读
+        return ''.join(digit_map[d] for d in digits_str)
+
+    # 1~9999：日语语义数值读
+    n = num
+    thousands_ja = ['', 'sen', 'nisen', 'sanzen', 'yonsen', 'gosen',
+                    'rokusen', 'nanasen', 'hassen', 'kyuusen']
     hundreds_ja = ['', 'hyaku', 'nihyaku', 'sanbyaku', 'yonhyaku', 'gohyaku',
                    'roppyaku', 'nanahyaku', 'happyaku', 'kyuuhyaku']
     tens_ja = ['', '', 'ni', 'san', 'yon', 'go', 'roku', 'nana', 'hachi', 'kyuu']
     ones_ja = ['', 'ichi', 'ni', 'san', 'yon', 'go', 'roku', 'nana', 'hachi', 'kyuu']
 
     result = ''
-
+    if n >= 1000:
+        result += thousands_ja[n // 1000]
+        n %= 1000
     if n >= 100:
         result += hundreds_ja[n // 100]
         n %= 100
-
     if n >= 20:
         result += tens_ja[n // 10] + 'juu'
         n %= 10
     elif n >= 10:
         result += 'juu'
         n %= 10
-
     if n > 0:
         result += ones_ja[n]
 
@@ -480,7 +500,7 @@ def min_error_split(target_list, s):
                             cost = 0
                         elif target == tail_pron:
                             cost = min(len(segment)*0.1, 1)
-                        elif segment=='wa' and target=='ha' or segment=='e' and target=='ha':
+                        elif segment == 'wa' and target == 'ha' or segment == 'e' and target == 'he':
                             # 此处可添加当て字
                             cost = 0.1
                         else:
@@ -744,12 +764,15 @@ _ALPHA_JA_PRON = {
 
 
 def _is_ja_initialism(word):
-    """判断日文行内的拉丁串是否按日语字母音逐字读（VIP→ブイアイピー，JK→ジェーケー）。
+    """判断日文行内的拉丁串是否按日语字母音逐字读（VIP→ブイアイピー，JK→ジェーケー，H→エイチ）。
 
-    日语台本里的拉丁串（无论大小写）声优绝大多数按カタカナ英語的字母音朗读。
-    纯字母串一律按日语字母音逐字展开，彻底避免走英语词典导致音素过短或丢失。
+    仅对「单字母」或「2~4 位全大写缩写」按字母音逐字展开；
+    普通英文单词（如 win / Win / love / kiss）交由 process_english_word 处理，
+    避免把 win-win 错误拼成 daburyuu-ai-enu。
     """
-    return bool(word and word.isascii() and word.isalpha())
+    if not (word and word.isascii() and word.isalpha()):
+        return False
+    return len(word) == 1 or (word.isupper() and len(word) <= 4)
 
 
 # 全角拉丁 → 半角，统一判定（含 ｗ 网络梗与 ＪＫ 等全角缩写）
@@ -836,15 +859,17 @@ def _parse_ja_tokens(line, lang, sokuon_split, hatsuon_split):
                         'type': 2,
                         'ruby': ruby_text[i]
                     })
-        # 隐式注音 [字符|romaji]
-        elif token.startswith('[') and token.endswith(']'):
-            content = token[1:-1]
-            parts = content.split('|')
-            if len(parts) != 2:
-                raise ValueError(f"注音格式错误：{token}")
-            kanji, ruby_text = parts
-            if not is_english(ruby_text):
-                raise ValueError(f"辅助注音格式错误：{token}")
+        # 隐式注音 [字符|romaji]（仅当严格满足 [非空|纯英文romaji] 时按辅助注音解析，
+        # 普通方括号文本如 [会長]/[キス] 降级走普通字符路径，避免抛 ValueError 整行崩溃）
+        elif (
+            token.startswith('[')
+            and token.endswith(']')
+            and '|' in token[1:-1]
+            and len(token[1:-1].split('|')) == 2
+            and token[1:-1].split('|')[0]
+            and is_english(token[1:-1].split('|')[1])
+        ):
+            kanji, ruby_text = token[1:-1].split('|')
             result.append({'orig': kanji, 'type': 5, 'pron': ruby_text})
         # 处理普通字符
         else:
@@ -942,13 +967,15 @@ def _annotate_pron(result):
                 # 中段有借音时按个数双写后字辅音（stutter 链 グッッ 等也能正确处理）
                 run = len(ruby_now) - len(ruby_now.rstrip('っッ'))
                 base = ruby_now[:-run] if run < len(ruby_now) else ''
+                # 剥除促音前残留的孤立延音符（如 ーっ / ーーッ），防止 pykakasi 产出非法 '-'
+                base_clean = ''.join(c for c in base if c not in PROLONG_SYMBOLS)
                 if postpron and postpron[0].isalpha():
                     # 有后字可借辅音：geminate 双写（中段促音）
                     cons = postpron[0]
                     if cons == 'c':
                         cons = 't'
-                    if base:
-                        prefix = safe_kks_convert(base)
+                    if base_clean:
+                        prefix = safe_kks_convert(base_clean).replace('-', '')
                         pron = prefix + cons * run
                     else:
                         # 句首/短句首结合促音（如 って、っき）：前面没有前置元音可闭塞，
@@ -968,8 +995,8 @@ def _annotate_pron(result):
                             pron = cons * run
                 else:
                     # 段末 / 后字无可借辅音：
-                    if base:
-                        pron = safe_kks_convert(base)
+                    if base_clean:
+                        pron = safe_kks_convert(base_clean).replace('-', '')
                     else:
                         # 独立促音（声门闭塞音 [ʔ] + 气流包络保持）：映射为 'q'
                         # 注：原为 "'*"，但 '*' 是 MMS_FA tokenizer 运行时追加的
@@ -984,8 +1011,8 @@ def _annotate_pron(result):
                     num_prolong += 1
                     idx -= 1
                 if num_prolong > 0:
-                    base_chars = ruby_now[:idx + 1]
-                    base_pron = safe_kks_convert(base_chars) if base_chars else ''
+                    base_chars = ruby_now[:idx + 1].lstrip(''.join(PROLONG_SYMBOLS))
+                    base_pron = safe_kks_convert(base_chars).replace('-', '') if base_chars else ''
                     if base_pron:
                         v = base_pron[-1]
                         # 1 个符号 -> 展开为 5 个元音 (base_pron 自带 1 个 + 补 4 个)
@@ -993,19 +1020,211 @@ def _annotate_pron(result):
                         add_count = 4 + 2 * (num_prolong - 1)
                         pron = base_pron + v * add_count
                     else:
-                        pron = safe_kks_convert(ruby_now)
+                        # 孤立长音符（如标点后的独立 ー/～）无前置元音可延续，按无声符号置空，
+                        # 避免 pykakasi 返回 '-' 混入对齐音素序列。
+                        pron = ''
                 else:
-                    pron = safe_kks_convert(ruby_now)
+                    ruby_clean = ruby_now.lstrip(''.join(PROLONG_SYMBOLS))
+                    pron = safe_kks_convert(ruby_clean).replace('-', '') if ruby_clean else ''
             result[i]['pron'] = pron
         postpron = result[i].get('pron', tail_pron)
     return result
 
 
+def _fix_number_counter_sandhi(result):
+    """修正常见「阿拉伯数字 + 量词」连读促音（如 1回→ikkai、1発→ippatsu、10回→jukkai、6回→rokkai、8回→hakkai）。"""
+    _SOKUON_K_COUNTERS = {'回', '個', '軒', '件', '箇所', 'ヶ所', 'か月', 'ヶ月', '巻', '曲', '階'}
+    _SOKUON_P_COUNTERS = {'発', '杯', '本', '匹', '分', '歩', '泊', '篇', '編'}
+    _SOKUON_S_COUNTERS = {'歳', '才', '冊', '足', '席', '節'}
+    _SOKUON_T_COUNTERS = {'通', '点', '頭', '滴', '丁'}
+    n = len(result)
+    for i in range(n - 1):
+        if result[i].get('type') != 4:
+            continue
+        num_str = normalize_numbers(get_norm_surface(result[i])).strip()
+        if not num_str.isdigit():
+            continue
+        nxt = result[i + 1]
+        nxt_surf = get_norm_surface(nxt).strip()
+        if not nxt_surf:
+            continue
+        first_c = nxt_surf[0]
+        nxt_pron = nxt.get('pron', '')
+        val = int(num_str)
+        last_digit = val % 10
+        if nxt_surf in _SOKUON_K_COUNTERS or first_c in ('回', '個'):
+            if last_digit == 1 and result[i].get('pron', '').endswith('ichi'):
+                result[i]['pron'] = result[i]['pron'][:-4] + 'ik'
+            elif last_digit == 6 and result[i].get('pron', '').endswith('roku'):
+                result[i]['pron'] = result[i]['pron'][:-4] + 'rok'
+            elif last_digit == 8 and result[i].get('pron', '').endswith('hachi'):
+                result[i]['pron'] = result[i]['pron'][:-5] + 'hak'
+            elif val > 0 and last_digit == 0 and result[i].get('pron', '').endswith('juu'):
+                result[i]['pron'] = result[i]['pron'][:-3] + 'juk'
+        elif nxt_surf in _SOKUON_P_COUNTERS or first_c in ('発', '杯', '本', '匹', '分'):
+            if last_digit in (1, 6, 8) or (val > 0 and last_digit == 0):
+                # 1/6/8/10 + h/f 量词发生半浊音化 + 促音（1発→ip+patsu, 1分→ip+pun）
+                if nxt_pron.startswith('fu'):
+                    nxt['pron'] = 'pu' + nxt_pron[2:]
+                elif nxt_pron.startswith('h'):
+                    nxt['pron'] = 'p' + nxt_pron[1:]
+                if nxt.get('pron', '').startswith('p'):
+                    if last_digit == 1 and result[i].get('pron', '').endswith('ichi'):
+                        result[i]['pron'] = result[i]['pron'][:-4] + 'ip'
+                    elif last_digit == 6 and result[i].get('pron', '').endswith('roku'):
+                        result[i]['pron'] = result[i]['pron'][:-4] + 'rop'
+                    elif last_digit == 8 and result[i].get('pron', '').endswith('hachi'):
+                        result[i]['pron'] = result[i]['pron'][:-5] + 'hap'
+                    elif val > 0 and last_digit == 0 and result[i].get('pron', '').endswith('juu'):
+                        result[i]['pron'] = result[i]['pron'][:-3] + 'jup'
+            elif last_digit == 3 and (nxt_surf in ('本', '杯', '匹') or first_c in ('本', '杯', '匹')):
+                # 3本→sanbon, 3杯→sanbai, 3匹→sanbiki
+                if nxt_pron.startswith(('h', 'p')):
+                    nxt['pron'] = 'b' + nxt_pron[1:]
+            elif last_digit in (2, 4, 5, 7, 9):
+                # 2/4/5/7/9 + 本/杯/匹/発/分 保持清音 h/f（修复 UniDic 把 2本 误读成 nipon）
+                if nxt_pron.startswith(('p', 'b')):
+                    if nxt_surf == '分' or first_c == '分':
+                        nxt['pron'] = 'fu' + nxt_pron[2:] if nxt_pron.startswith(('pu', 'bu')) else 'f' + nxt_pron[1:]
+                    else:
+                        nxt['pron'] = 'h' + nxt_pron[1:]
+        elif nxt_surf in _SOKUON_S_COUNTERS or first_c in ('歳', '才', '冊'):
+            if last_digit == 1 and result[i].get('pron', '').endswith('ichi'):
+                result[i]['pron'] = result[i]['pron'][:-4] + 'is'
+            elif last_digit == 8 and result[i].get('pron', '').endswith('hachi'):
+                result[i]['pron'] = result[i]['pron'][:-5] + 'has'
+            elif val > 0 and last_digit == 0 and result[i].get('pron', '').endswith('juu'):
+                result[i]['pron'] = result[i]['pron'][:-3] + 'jus'
+        elif nxt_surf in _SOKUON_T_COUNTERS:
+            if last_digit == 1 and result[i].get('pron', '').endswith('ichi'):
+                result[i]['pron'] = result[i]['pron'][:-4] + 'it'
+            elif last_digit == 8 and result[i].get('pron', '').endswith('hachi'):
+                result[i]['pron'] = result[i]['pron'][:-5] + 'hat'
+            elif val > 0 and last_digit == 0 and result[i].get('pron', '').endswith('juu'):
+                result[i]['pron'] = result[i]['pron'][:-3] + 'jut'
+        elif nxt_surf == '月' and 1 <= val <= 12:
+            # 1月~12月: 月读 gatsu（4月→shigatsu, 7月→shichigatsu, 9月→kugatsu），修正 UniDic 误读 tsuki
+            _MONTH_NUM = {4: 'shi', 7: 'shichi', 9: 'ku'}
+            if val in _MONTH_NUM:
+                result[i]['pron'] = _MONTH_NUM[val]
+            # 清理可能附带的占位符并设 月 的读音为 gatsu
+            nxt['pron'] = 'gatsu'
+            k = i + 2
+            while k < n and result[k].get(F.RUBY_PLACEHOLDER):
+                result[k]['pron'] = ''
+                k += 1
+        elif nxt_surf == '日' and val >= 2:
+            # 2日~10日 / 14日 / 20日 / 24日 特读，其余 >=11日 为 N+nichi（修正 2日→nika、3日→sanka、21日→nijuuichika）
+            _SPECIAL_DAY = {
+                2: ('futsu', 'ka'), 3: ('mik', 'ka'), 4: ('yok', 'ka'),
+                5: ('itsu', 'ka'), 6: ('mui', 'ka'), 7: ('nano', 'ka'),
+                8: ('you', 'ka'), 9: ('kokono', 'ka'), 10: ('too', 'ka'),
+                14: ('juuyok', 'ka'), 20: ('hatsu', 'ka'), 24: ('nijuuyok', 'ka'),
+            }
+            if val in _SPECIAL_DAY:
+                result[i]['pron'], nxt['pron'] = _SPECIAL_DAY[val]
+                k = i + 2
+                while k < n and result[k].get(F.RUBY_PLACEHOLDER):
+                    result[k]['pron'] = ''
+                    k += 1
+            elif val >= 11 and nxt_pron == 'ka':
+                nxt['pron'] = 'nichi'
+    return result
+
+
 def _fix_ha_he(result):
-    """通用读音修正：借助 Janome+pykakasi 修正助词 は→wa、へ→e。原地修改并返回。"""
+    """通用读音修正：优先使用 fugashi(UniDic) 词性精确修正助词 は→wa、へ→e（同时覆盖含汉字句与纯假名句）。
+
+    仅在 fugashi 不可用时回退至 Janome + min_error_split。原地修改并返回。
+    """
+    has_ha_or_he = any(
+        item.get('type') in (2, 3) and item.get('orig') in ('は', 'へ')
+        for item in result
+    )
+    if not has_ha_or_he:
+        return result
+
+    # 构造带字符偏移的表层串（保留标点以维持完整语境，供 fugashi 精确识别助词）
+    surf_parts = []
+    item_offsets = {}  # char_offset -> result_idx（仅记录单字 は/へ 项）
+    cursor = 0
+    for idx, item in enumerate(result):
+        if item.get(F.RUBY_PLACEHOLDER):
+            continue
+        o = item.get('orig', '')
+        if not o or o == '\n':
+            continue
+        if item.get('type') in (2, 3) and o in ('は', 'へ'):
+            item_offsets[cursor] = idx
+        surf_parts.append(o)
+        cursor += len(o)
+    if not item_offsets:
+        return result
+    full_surface = ''.join(surf_parts)
+
+    # ── 主路径：fugashi + UniDic（纯假名句与含汉字句均可精确判定助词）──
+    _BREATH_KANA_BEFORE_HA = frozenset('あぁんっッはふひへほうぅえぇおぉ')
+    ra = _get_ruby_annotator()
+    tagger = getattr(ra, '_tagger', None) if ra is not None else None
+    if tagger is not None:
+        try:
+            pos = 0
+            prev_word = None
+            for word in tagger(full_surface):
+                ws = word.surface
+                if not ws:
+                    continue
+                st = full_surface.find(ws, pos)
+                if st < 0:
+                    st = pos
+                pos = st + len(ws)
+                if ws not in ('は', 'へ') or st not in item_offsets:
+                    prev_word = word
+                    continue
+                feat = word.feature
+                pos1 = getattr(feat, 'pos1', None)
+                pron_f = getattr(feat, 'pron', None)
+                r_idx = item_offsets[st]
+                # 助词 は / へ 必须紧接在前置实词之后：
+                # 位于句首、或紧邻标点/停顿/空白之后的独立「は」「へ」（如 んっ…は…、は、はい、…へ…）
+                # 均属喘息/感叹/结巴重复，绝不可误改作助词 wa / e。
+                prev_is_boundary = (r_idx == 0)
+                if not prev_is_boundary:
+                    prev_it = result[r_idx - 1]
+                    prev_o = prev_it.get('orig', '')
+                    if (
+                        prev_it.get('type') == 0
+                        and not prev_it.get('pron')
+                    ) or prev_o in _PUNCT_OR_SIL or prev_o in ('\n', '「', '『', '（', '(', '【'):
+                        prev_is_boundary = True
+                if prev_is_boundary:
+                    prev_word = word
+                    continue
+
+                if ws == 'は':
+                    # 保护笑声/喘息（如 あは♡、あは、んはあっ、んはあああっ）：
+                    # 若前词是感叹词或单假名喘息词（区别于 お兄さん 末尾的 さん），或后接小假名/延音/促音，均保持 ha。
+                    prev_w_surf = prev_word.surface if prev_word is not None else ''
+                    prev_w_pos1 = getattr(getattr(prev_word, 'feature', None), 'pos1', None) if prev_word is not None else None
+                    is_breath_prev = (
+                        prev_w_pos1 == '感動詞'
+                        or prev_w_surf in _BREATH_KANA_BEFORE_HA
+                    )
+                    nxt_o = result[r_idx + 1].get('orig', '') if r_idx + 1 < len(result) else ''
+                    is_breath_next = bool(nxt_o) and nxt_o[0] in ('ぁ', 'ー', '～', '〜', '~', 'っ', 'ッ')
+                    if not is_breath_prev and not is_breath_next and pos1 == '助詞' and pron_f == 'ワ':
+                        result[r_idx]['pron'] = 'wa'
+                elif ws == 'へ':
+                    if pos1 == '助詞' and pron_f == 'エ':
+                        result[r_idx]['pron'] = 'e'
+                prev_word = word
+            return result
+        except Exception as _e:
+            logger.warning('fugashi 助词 は/へ 修正异常，回退 Janome (%s: %s)', type(_e).__name__, _e)
+
+    # ── 回退路径：Janome + pykakasi + min_error_split ──
     line_pron_list = [item['pron'] for item in result]
     line_surface = ''.join([get_norm_surface(i) for i in result])
-    # 纯假名/呻吟句无汉字，Janome 可能误判助词（如把感叹词的 は 读成 wa），直接跳过
     if any(is_kanji(c) for c in line_surface):
         try:
             token_phonetic = ''.join([token.phonetic for token in _get_tokenizer().tokenize(line_surface)])
@@ -1020,7 +1239,6 @@ def _fix_ha_he(result):
                 if result[i]['type'] in (2, 3):
                     try:
                         if result[i]['orig'] == 'は' and line_roma_proc[i] == 'wa':
-                            # 行首独立的「は？」是感叹词。后文含汉字时也保留原读音。
                             if (i == 0 and result[i]['type'] == 3 and len(result) > 1
                                     and result[1]['orig'] in ('?', '？')):
                                 continue
@@ -1116,23 +1334,28 @@ def process_haruhi_line(line, lang='jaen', sokuon_split=False, hatsuon_split=Tru
             lang = 'jaen'
 
     if lang in ['ja', 'jaen']:
-        # 自动振假名：裸汉字 → {漢字|かな}，避免被默认判 type=0 丢弃。
-        # use_yomikata=False 跳过 dBert 异读层（避免逐行加载重型模型、且
-        # 台本句无孤立词上下文，不应伪造读音）；缺模型时本就走 UniDic/pykakasi。
-        ra = _get_ruby_annotator()
-        if ra is not None:
-            try:
-                line = ra.annotate(line, use_yomikata=False)
-            except Exception as _e:
-                msg = f"⚠ [haruraw2norm] RubyAnnotator 注音失败，按原文解析: {line[:40]!r} ({type(_e).__name__}: {_e})"
-                logger.warning(msg)
+        # 仅当存在未被 {…|…} 包裹的裸汉字时才补调自动振假名，避免对已注音行重复扫表
+        has_bare_kanji = any(
+            is_kanji(ch)
+            for seg in re.split(r'\{[^{}]*\}', line)
+            for ch in seg
+        )
+        if has_bare_kanji:
+            ra = _get_ruby_annotator()
+            if ra is not None:
                 try:
-                    print(msg, file=sys.stderr)
-                except Exception:
-                    pass
+                    line = ra.annotate(line, use_yomikata=False)
+                except Exception as _e:
+                    msg = f"⚠ [haruraw2norm] RubyAnnotator 注音失败，按原文解析: {line[:40]!r} ({type(_e).__name__}: {_e})"
+                    logger.warning(msg)
+                    try:
+                        print(msg, file=sys.stderr)
+                    except Exception:
+                        pass
         result = _parse_ja_tokens(line, lang, sokuon_split, hatsuon_split)
         result = haruhi_eng_pron(result, ja_context=True)
         result = _annotate_pron(result)
+        result = _fix_number_counter_sandhi(result)
         result = _fix_ha_he(result)
         result = _rescue_isolated_sokuon(result)
         result = _rescue_sentence_head_sokuon(result)
