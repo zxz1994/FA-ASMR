@@ -1026,10 +1026,14 @@ def _annotate_pron(result):
                                 k_nxt += 1
                             if k_nxt >= len(result) or result[k_nxt].get('type') == 0:
                                 is_clause_final_drawl = True
-                        if is_clause_final_drawl:
+                        # 汉字注音中的标准单长音符 ー（如 UniDic 产出的 じょーず / さいこー / こーふん）
+                        # 属正常 2 拍日语长音，按 2 拍展开（joo / koo），不再强行展开为 5 连元音（jooooo）
+                        # 导致 CTC 目标要求 5 个 blank 隔开的元音峰而打崩实词锚点。
+                        is_kanji_std_long = (result[i].get('type') == 2 and num_prolong == 1)
+                        if is_clause_final_drawl or is_kanji_std_long:
                             add_count = 0 if (len(base_pron) >= 2 and base_pron[-2] == v) else 1
                         else:
-                            # 词中长音与汉字注音保留既有 5+2*(N-1) 展开，维持既有双视角切块与跳过弧标定
+                            # 假名词中显式拖音（如 おぉ～い / ろぉ～く）保留既有 5+2*(N-1) 展开
                             add_count = 4 + 2 * (num_prolong - 1)
                         pron = base_pron + v * add_count
                     else:

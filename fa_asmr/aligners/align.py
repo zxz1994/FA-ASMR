@@ -281,11 +281,16 @@ def align_audio_with_text(
             blank=blank,
         ) or None
 
-    # 模式 1 保守未录子句跳过弧：仅对非拟声且 >= min_word_skip_tokens 音素的子句开放高门槛跳过弧，
-    # 防止台本残留的未录台词/舞台标注/删戏句把邻句强行压扁或拉扯错位；同时避免误跳真实气音/喘息。
+    # 模式 1 子句跳过弧：
+    #   · 非拟声实词：仅对 >= min_word_skip_tokens 音素开放高门槛跳过弧（word_skip_token_penalty=6.5），
+    #     防止台本残留的未录台词/删戏句把邻句强行压扁或拉扯错位；
+    #   · 易错拟声子句：开放适中门槛跳过弧（ono_skip_token_penalty=3.8），当纯水声/舔耳间隙内
+    #     连写十余个拟声而声学无对应音素时，允许 CTC 直接跳过，不再向右挤占后面真实台词的起点。
     _enable_word_skip = bool(kwargs.get("enable_word_skip", True))
     _word_skip_token_penalty = float(kwargs.get("word_skip_token_penalty", 6.5))
     _min_word_skip_tokens = int(kwargs.get("min_word_skip_tokens", 5))
+    _enable_ono_skip = bool(kwargs.get("enable_ono_skip", True))
+    _ono_skip_token_penalty = float(kwargs.get("ono_skip_token_penalty", 3.8))
     _enable_inter_line_filler = bool(kwargs.get("enable_inter_line_filler", False))
     _inter_line_filler_margin = float(kwargs.get("inter_line_filler_margin", 3.0))
 
@@ -317,21 +322,25 @@ def align_audio_with_text(
 
     skip_prev_state = None
     skip_penalty = None
-    if _enable_word_skip and _flat_n > 0:
+    if (_enable_word_skip or _enable_ono_skip) and _flat_n > 0:
         _states_n = _flat_n * 2 + 1
         skip_prev_state = np.full(_states_n, -1, dtype=np.int32)
         skip_penalty = np.zeros(_states_n, dtype=np.float32)
         _has_any_skip = False
         for _li, (_st_t, _en_t) in enumerate(_clause_tok_spans):
             _n_tok = _en_t - _st_t
-            if _n_tok < _min_word_skip_tokens:
+            if _n_tok <= 0:
                 continue
             _is_ono_cl = bool(
                 _ono_clause_flags is not None
                 and _li < len(_ono_clause_flags)
                 and _ono_clause_flags[_li]
             )
-            if not _is_ono_cl:
+            if _is_ono_cl and _enable_ono_skip:
+                skip_prev_state[2 * _en_t] = np.int32(2 * _st_t)
+                skip_penalty[2 * _en_t] = np.float32(_n_tok * _ono_skip_token_penalty)
+                _has_any_skip = True
+            elif (not _is_ono_cl) and _enable_word_skip and _n_tok >= _min_word_skip_tokens:
                 skip_prev_state[2 * _en_t] = np.int32(2 * _st_t)
                 skip_penalty[2 * _en_t] = np.float32(_n_tok * _word_skip_token_penalty)
                 _has_any_skip = True
@@ -383,34 +392,44 @@ def align_audio_with_text(
     )
 
     _hit_mask = getattr(aligner, "_last_hit_mask", None)
-    if _enable_word_skip and skip_prev_state is not None and _hit_mask is not None:
-        _skipped_lines = set()
+    if (_enable_word_skip or _enable_ono_skip) and skip_prev_state is not None and _hit_mask is not None:
+        _skipped_word_lines = set()
+        _skipped_ono_lines = set()
         _clause_surfaces = kwargs.get("clause_surfaces")
         for _li, (_st_t, _en_t) in enumerate(_clause_tok_spans):
-            if (_en_t - _st_t) < _min_word_skip_tokens:
+            _n_tok = _en_t - _st_t
+            if _n_tok <= 0:
                 continue
             _is_ono_cl = bool(
                 _ono_clause_flags is not None
                 and _li < len(_ono_clause_flags)
                 and _ono_clause_flags[_li]
             )
-            if not _is_ono_cl and not bool(np.any(_hit_mask[_st_t:_en_t])):
-                _skipped_lines.add(_li)
-        if _skipped_lines:
+            if bool(np.any(_hit_mask[_st_t:_en_t])):
+                continue
+            if _is_ono_cl and _enable_ono_skip:
+                _skipped_ono_lines.add(_li)
+            elif (not _is_ono_cl) and _enable_word_skip and _n_tok >= _min_word_skip_tokens:
+                _skipped_word_lines.add(_li)
+        _all_skipped = _skipped_word_lines | _skipped_ono_lines
+        if _all_skipped:
             for r in results:
-                if r.get("line_index") in _skipped_lines:
+                if r.get("line_index") in _all_skipped:
                     r["skipped"] = True
             if log_callback:
-                _skip_samples = []
-                for _sli in sorted(_skipped_lines)[:6]:
-                    _txt = (
-                        _clause_surfaces[_sli]
-                        if _clause_surfaces and _sli < len(_clause_surfaces)
-                        else "".join(text_tokens[_sli])
-                    )
-                    _skip_samples.append(f"「{_txt}」")
-                _extra = f" 等共 {len(_skipped_lines)} 句" if len(_skipped_lines) > 6 else ""
-                log_callback(f"  ⏭ [未录跳过] 跳过无声学对应子句: {', '.join(_skip_samples)}{_extra}")
+                if _skipped_word_lines:
+                    _skip_samples = []
+                    for _sli in sorted(_skipped_word_lines)[:6]:
+                        _txt = (
+                            _clause_surfaces[_sli]
+                            if _clause_surfaces and _sli < len(_clause_surfaces)
+                            else "".join(text_tokens[_sli])
+                        )
+                        _skip_samples.append(f"「{_txt}」")
+                    _extra = f" 等共 {len(_skipped_word_lines)} 句" if len(_skipped_word_lines) > 6 else ""
+                    log_callback(f"  ⏭ [未录跳过] 跳过无声学对应子句: {', '.join(_skip_samples)}{_extra}")
+                if _skipped_ono_lines:
+                    log_callback(f"  ⏭ [拟声跳过] CTC 直接跳过 {len(_skipped_ono_lines)} 处无对应人声的易错拟声子句")
 
     if kwargs.get("enable_tail_continuation", True):
         tail_stats = extend_clause_tail_ends(

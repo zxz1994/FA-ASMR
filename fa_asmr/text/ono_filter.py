@@ -38,12 +38,15 @@ _COLLAPSE_SEC: float = 2.0   # 坍缩：单 token 独占时长（秒）
 #   需 4 字×0.10 + 1 停顿×0.30 = 0.7s —— 物理上塞不下，判定被压扁。
 _MIN_KANA_SEC: float = 0.10    # 每个假名最少占用的时长（秒）
 _MIN_PAUSE_SEC: float = 0.30   # 每个停顿点（标点分段处）最少占用的时长（秒）
-_MAX_CLAUSE_TOKENS: int = 4      # 子句 token 数上限
+_CLAUSE_SQUEEZE_KANA_SEC: float = 0.06  # 单拟声子句压扁下限（>=3 假名时每假名最少占 0.06s）
+_LOW_SCORE_ABS: float = -4.8   # 声学低分绝对上限（CTC token 均值低于此值且低于基线）
+_LOW_SCORE_DROP: float = 2.8   # 相对本轨非拟声实词中位分的跌落幅度
+_MAX_CLAUSE_TOKENS: int = 12     # 子句 token 数上限（放宽以覆盖 じゅぶぶぶぶ / れろれろれろぉ 等长拟声）
 _MAX_ONO_LINE_CHARS: int = 24    # 整行长度上限（字符）
 # 易错拟声段「连接点」的时间邻近上限（秒）。
 #   保留条件 = 类型相邻(N) 且 【上一句句尾 → 下一句句首】间隔 <= 此值。
-#   超过说明该拟声其实悬空离台词很远（如 E 距上一句 N 达 45s），不算连接，删。
-_LINK_GAP_SEC: float = 10.0
+#   超过说明该拟声其实悬空离台词很远（如 E 距上一句 N 达 5s+），不算连接，删。
+_LINK_GAP_SEC: float = 3.0
 
 # ── 拟声判定（用新架构）──
 from fa_asmr.text.ono_base import (
@@ -101,12 +104,19 @@ def mark_ono_candidates(
     if not result_list or not alignment_results:
         return {"scanned": 0, "marked": 0, "records": []}
 
-    # flat alignment 下标 → 时间
+    # flat alignment 下标 → 时间 & 声学得分
     flat_time: Dict[int, Tuple[float, float]] = {}
+    flat_score: Dict[int, float] = {}
     for fi, r in enumerate(alignment_results):
         ri = token_to_index_map.get(fi)
         if ri is not None and r.get("original_start") is not None:
             flat_time[ri] = (float(r["original_start"]), float(r["original_end"]))
+            sc = r.get("score")
+            if sc is not None and not r.get("skipped"):
+                try:
+                    flat_score[ri] = float(sc)
+                except (TypeError, ValueError):
+                    pass
 
     # 重建对齐子句（换行/标点为界）—— 用全项目统一判据 is_clause_boundary
     clauses: List[List[int]] = []
@@ -134,6 +144,24 @@ def mark_ono_candidates(
         for _ri in _cl:
             result_list[_ri][F.CLAUSE_HEAD] = _cl[0]
             result_list[_ri][F.CLAUSE_ONO] = _is_ono_cl
+
+    # 计算本轨非拟声实词的 CTC 声学得分中位值作为基线（无实词分时退回全部得分中位值）
+    _real_scores = sorted(
+        sc for ri, sc in flat_score.items()
+        if not result_list[ri].get(F.CLAUSE_ONO, False)
+    )
+    if _real_scores:
+        _base_med_score: Optional[float] = _real_scores[len(_real_scores) // 2]
+    elif flat_score:
+        _all_sc = sorted(flat_score.values())
+        _base_med_score = _all_sc[len(_all_sc) // 2]
+    else:
+        _base_med_score = None
+    _low_score_thr: Optional[float] = (
+        min(_LOW_SCORE_ABS, _base_med_score - _LOW_SCORE_DROP)
+        if _base_med_score is not None
+        else None
+    )
 
     all_pron_ri: List[int] = [ri for clause in clauses for ri in clause]
     pos_of = {ri: k for k, ri in enumerate(all_pron_ri)}
@@ -179,7 +207,8 @@ def mark_ono_candidates(
         fly_before = (gap_before is not None and gap_before > gap_threshold)
         fly_after = (gap_after is not None and gap_after > gap_threshold)
         flyaway = fly_before or fly_after
-        stretched = (en - st) > dur_threshold
+        eff_dur_thr = max(dur_threshold, 0.55 * len(timed))
+        stretched = (en - st) > eff_dur_thr
 
         inner_gap = 0.0
         if len(timed) >= 2:
@@ -202,7 +231,28 @@ def mark_ono_candidates(
         all_vague = bool(timed) and all(
             _is_vague_pron(result_list[ri].get("pron", "")) for ri in clause)
 
-        if flyaway or stretched or tight_sandwich or torn or all_vague:
+        # 声学极低分判据：几何时间正常但 CTC 根本没对上声音的硬凑拟声（跳过已波形验证的共享拟声）
+        is_verified_ono = any(result_list[ri].get("_verified_ono") for ri in clause)
+        cl_scores = [flat_score[ri] for ri in timed if ri in flat_score]
+        mean_score = (sum(cl_scores) / len(cl_scores)) if cl_scores else None
+        low_score = (
+            not is_verified_ono
+            and _low_score_thr is not None
+            and mean_score is not None
+            and mean_score < _low_score_thr
+        )
+
+        # 子句级压扁判据：>=3 假名的拟声子句被压进极窄窗口（如 ちゅぷぅ 4 字挤在 0.16s）
+        surf_kana_len = sum(
+            1 for ch in surface
+            if ("\u3041" <= ch <= "\u309F") or ("\u30A0" <= ch <= "\u30FF") or ch in "ー～〜~"
+        )
+        squeezed_cl = (
+            surf_kana_len >= 3
+            and (en - st) < surf_kana_len * _CLAUSE_SQUEEZE_KANA_SEC
+        )
+
+        if flyaway or stretched or tight_sandwich or torn or all_vague or low_score or squeezed_cl:
             reason = []
             if flyaway:
                 gb_s = f"{gap_before:.1f}" if gap_before is not None else "-"
@@ -216,6 +266,10 @@ def mark_ono_candidates(
                 reason.append(f"内部撕裂({inner_gap:.1f}s)")
             if all_vague:
                 reason.append("无明确发音(纯元音)")
+            if low_score and mean_score is not None:
+                reason.append(f"声学低分({mean_score:.2f})")
+            if squeezed_cl:
+                reason.append(f"子句压扁({en-st:.2f}s)")
             for ri in clause:
                 result_list[ri][F.ONO_MARK] = True
                 result_list[ri][F.ONO_REASON] = "；".join(reason)
@@ -496,72 +550,102 @@ def decide_ono_deletions(
         })
         log(f"  [拟声删除·决策] 「{surface[:26]}」{reason}")
 
-    # 第一优先：阶段一标记过的子句 —— **仅限最终字幕行首**
+    # 第一优先：阶段一标记过的子句 —— **仅限最终字幕行首（及纯拟声行严重拉伸/撕裂）**
     #
-    # 阶段一是【子句级、不限位置】判定，行中间的子句（んんちゅん、ちゅるんん）
-    # 也会被标记。但在最终字幕结构里，只有【行首】的拟声会因错位而不可信；
-    # 行中内容跟着行首走，删了就是误删语义。故此处必须过滤「是否行首」。
+    # 阶段一是【子句级、不限位置】判定，行中/行尾的子句也会被标记。
+    # 在混合行（含真实台词）中，行中/行尾拟声不直接破坏台词出场时机、为字幕完整度保留不动；
+    # 真正破坏观感的是【行首连续多个坏拟声】（例如「ジュるる…れろれろ…ぐぽ♡ 奥舐めながらぁ…」），
+    # 只删第一个会把后续坏拟声留成新行首、导致真台词提前数秒出场。
     #
-    # 删除范围按行类型区分：
-    #   · 纯易错拟声行 -> **整行删除**（行内全是呻吟，行首错位说明整行时间轴
-    #     都是错的，只删行首会留下对不上时间的残串）
-    #   · 其余行       -> 只删被标记的【行首子句】，后面跟着的台词不动
-    #
-    # 关键：行首必须用【删除前的原始行结构】一次性算出，
-    # 不能边删边判 —— 否则删掉行首后，原本的行中会变成新行首而被级联误删
-    # （实测：ふぅ 行首被删 → んんちゅん 变成新行首 → 被误删）。
-    #
-    # 行号直接用 groups 的现成结构反查（token 下标 -> groups 下标），
-    # 不要另建一套编号 —— 两套编号极易错位，且 groups 末尾会多 append 一行，
-    # 行数定义与「遇 \n 才推进」的计数不一致。
-    _line_heads = {}                 # 行首 token 下标 -> groups 下标
-    _line_of_idx = {}                # token 下标      -> groups 下标
-    for _li, _g in enumerate(groups):
-        for _ri in _g:
-            _line_of_idx[_ri] = _li
-        # 行首 = 该行第一个非空、非标点的项（标点也算在行的区间内，故用 line_spans）
-        _s, _e = line_spans[_li]
-        for _ri in range(_s, _e):
-            _o = result_list[_ri].get("orig", "")
-            if _o and _o != "\n":
-                _line_heads[_ri] = _li
-                break
+    # 因此按行类型精确区分：
+    #   · 纯易错拟声行 -> 行首有 _ono_mark，或行内任意子句存在严重拉伸/内部撕裂，直接**整行删除**；
+    #   · 混合行       -> 从行首第一个发音子句起，**连续剥离所有已标 _ono_mark 的易错拟声子句**，
+    #                     一旦遇到未标记的正常拟声或实词立即停止（绝不误伤未标记的正常拟声，
+    #                     也绝不动行中/行尾拟声）。
+    def _is_severe_marked(ri: int) -> bool:
+        it_m = result_list[ri]
+        if not it_m.get(F.ONO_MARK) or it_m.get(F.ONO_DROPPED):
+            return False
+        rsn = str(it_m.get(F.ONO_REASON, "") or "")
+        return ("拉伸" in rsn) or ("内部撕裂" in rsn)
 
-    def _apply_marked_clause(marked_clause: List[int]):
-        """对被标记的行首子句执行删除。
+    def _split_line_pron_clauses(li: int) -> List[List[int]]:
+        """将第 li 行的发音 token 按子句边界切分为连续子句列表。"""
+        s_ln, e_ln = line_spans[li]
+        cls_list: List[List[int]] = []
+        cur_cl: List[int] = []
+        for idx_r in range(s_ln, e_ln):
+            it_r = result_list[idx_r]
+            if _clause.is_clause_boundary(it_r):
+                if cur_cl:
+                    cls_list.append(cur_cl)
+                    cur_cl = []
+                continue
+            if it_r.get("pron") and not it_r.get(F.ONO_DROPPED):
+                cur_cl.append(idx_r)
+        if cur_cl:
+            cls_list.append(cur_cl)
+        return cls_list
 
-        纯易错拟声行 -> 整行删除；混合行 -> 只删该子句。
-        """
-        if not marked_clause:
+    def _drop_marked_head_clause(cl_ris: List[int]) -> None:
+        if not cl_ris:
             return
-        _li = _line_of_idx.get(marked_clause[0])
-        if _li is not None and _is_easy_ono(_li):
-            # 纯易错拟声行：整行删除
-            _drop_group(groups[_li], "纯拟声行首异常(整行删)")
-        else:
-            # 混合行：只删被标记的行首子句
-            for ri in marked_clause:
-                _drop(ri)
-        _cascade_punct(marked_clause)
+        lo_c, hi_c = cl_ris[0], cl_ris[-1]
+        surface = "".join(result_list[r].get("orig", "") for r in cl_ris)
+        if _is_blocked(surface):
+            return
+        ts = _times(cl_ris)
+        for r in cl_ris:
+            _drop(r)
+        # 顺带清理该子句内部与紧随尾部附着的延音符/独立浊点/无读音促音，防止残留孤立「～」「゛」
+        for j in range(lo_c, hi_c + 1):
+            it_j = result_list[j]
+            if not it_j.get(F.ONO_DROPPED) and not it_j.get("pron"):
+                if _clause.is_prolong_mark(it_j) or _clause.is_voicing_mark(it_j) or it_j.get("orig") in ("っ", "ッ"):
+                    _drop(j)
+        j_tail = hi_c + 1
+        while j_tail < len(result_list):
+            it_t = result_list[j_tail]
+            if it_t.get("orig") == "\n" or it_t.get("pron"):
+                break
+            if _clause.is_prolong_mark(it_t) or _clause.is_voicing_mark(it_t) or it_t.get("orig") in ("っ", "ッ"):
+                _drop(j_tail)
+                j_tail += 1
+            else:
+                break
+        _cascade_punct(cl_ris)
+        records.append({
+            "kind": "决策",
+            "start": ts[0][0] if ts else None,
+            "text": surface,
+            "reason": "混合行行首异常拟声(剥离)",
+        })
+        log(f"  [拟声删除·决策] 「{surface[:26]}」混合行行首异常拟声(剥离)")
 
-    marked_clause: List[int] = []
-    for i, it in enumerate(result_list):
-        if it.get(F.ONO_MARK) and not it.get(F.ONO_DROPPED):
-            if not marked_clause:
-                # 子句起点：非行首则整段跳过
-                if i not in _line_heads:
-                    marked_clause.append(-1)      # 占位标记「跳过中」
-                    continue
-            if marked_clause and marked_clause[-1] == -1:
-                continue                          # 仍在跳过的子句内
-            marked_clause.append(i)
+    for _li, _g in enumerate(groups):
+        if not _g:
+            continue
+        _line_clauses = _split_line_pron_clauses(_li)
+        if not _line_clauses:
+            continue
+        if _is_easy_ono(_li):
+            _head_marked = any(result_list[r].get(F.ONO_MARK) for r in _line_clauses[0])
+            if _head_marked:
+                _drop_group(_g, "纯拟声行首异常(整行删)")
+            elif any(_is_severe_marked(r) for r in _g):
+                _drop_group(_g, "纯拟声含拉伸/撕裂(整行删)")
         else:
-            if marked_clause:
-                if marked_clause[-1] != -1:
-                    _apply_marked_clause(marked_clause)
-                marked_clause = []
-    if marked_clause and marked_clause[-1] != -1:
-        _apply_marked_clause(marked_clause)
+            # 混合行：仅从行首起连续剥离已被阶段一标记的坏拟声子句，遇未标记项或实词立刻停手
+            for _cl in _line_clauses:
+                if all(
+                    result_list[r].get(F.ONO_MARK)
+                    and result_list[r].get(F.CLAUSE_ONO, False)
+                    and not result_list[r].get(F.ONO_DROPPED)
+                    for r in _cl
+                ):
+                    _drop_marked_head_clause(_cl)
+                else:
+                    break
 
     # 第二优先：行级结构异常
     #

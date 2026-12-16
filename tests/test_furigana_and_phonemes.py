@@ -254,13 +254,13 @@ class TestFuriganaAndPhonemeFixes(unittest.TestCase):
         byu_prons = [t["pron"] for t in toks_byu if t.get("pron")]
         self.assertEqual(byu_prons[-1], "uu")
 
-        # Mid-word type=3 and type=2 kanji long vowels keep legacy expansion for calibrated skip/segment thresholds
+        # Mid-word type=3 drawls keep legacy 5-vowel expansion; type=2 kanji standard long vowel ー uses 2-mora
         toks_mid = process_haruhi_line("かたーくして", lang="jaen")
         mid_prons = [t["pron"] for t in toks_mid if t.get("pron")]
         self.assertTrue(any(p.endswith("aaaaa") for p in mid_prons), f"Expected mid-word 5-vowel: {mid_prons}")
         toks_kanji = process_haruhi_line("{女性|じょせー}です", lang="jaen")
         k_prons = [t["pron"] for t in toks_kanji if t.get("pron")]
-        self.assertTrue(any(p.endswith("eeeee") for p in k_prons), f"Expected type=2 5-vowel: {k_prons}")
+        self.assertEqual(k_prons, ["jo", "see", "de", "su"])
 
 
 if __name__ == "__main__":

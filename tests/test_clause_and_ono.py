@@ -619,6 +619,243 @@ class TestUnisonSpeakerBoundaryAndBlocklist(unittest.TestCase):
             if line_idx < n_prot and row.get("pron"):
                 self.assertFalse(row.get(F.ONO_DROPPED), f"Protected line {lines[line_idx]} dropped!")
 
+    def test_decide_ono_peels_consecutive_leading_marked_and_leading_punct_only(self):
+        """混合行行首连续多个已标坏拟声全部剥离（含前导省略号），遇未标记拟声或实词立刻停手，行中/行尾不动。"""
+        from fa_asmr.text.ono_filter import decide_ono_deletions
+
+        def _t(orig, pron, st, en, ono=True, mark=False, reason=""):
+            d = {"orig": orig, "type": 3, "pron": pron, "start": st, "end": en, F.CLAUSE_ONO: ono}
+            if mark:
+                d[F.ONO_MARK] = True
+                d[F.ONO_REASON] = reason
+            return d
+
+        def _p(orig):
+            return {"orig": orig, "type": 0, "pron": ""}
+
+        # 1) 复现 Track 6 #46：行首 3 个连续已标坏拟声 + 实词 -> 3 个全剥，实词完好
+        rl_multi = [
+            _t("じゅ", "ju", 1.0, 4.0, True, True, "拉伸(5.6s)"),
+            _t("る", "ru", 4.0, 6.6, True, True, "拉伸(5.6s)"),
+            _p("…"),
+            _t("れ", "re", 7.0, 9.5, True, True, "拉伸(5.6s)"),
+            _t("ろ", "ro", 9.5, 12.6, True, True, "拉伸(5.6s)"),
+            _p("…"),
+            _t("ぐ", "gu", 13.0, 14.9, True, True, "内部撕裂(1.9s)"),
+            _t("ぽ", "po", 14.9, 15.0, True, True, "内部撕裂(1.9s)"),
+            _p("♡"),
+            _p(" "),
+            _t("奥", "oku", 16.0, 16.5, False, False),
+            _t("舐め", "name", 16.5, 17.2, False, False),
+            _p("\n"),
+        ]
+        decide_ono_deletions(rl_multi)
+        kept_1 = "".join(it["orig"] for it in rl_multi if not it.get(F.ONO_DROPPED) and it["orig"] != "\n")
+        self.assertEqual(kept_1, "奥舐め")
+
+        # 2) 前导标点 + 已标坏拟声 + 未标正常拟声 + 实词 -> 只剥第一个已标坏拟声，遇未标拟声立即停手
+        rl_stop = [
+            _p("…"),
+            _t("ふ", "fu", 1.0, 4.5, True, True, "拉伸(3.5s)"),
+            _p("、"),
+            _t("ん", "N", 5.0, 5.2, True, False),
+            _t("ちゅ", "chu", 5.2, 5.4, True, False),
+            _p("、"),
+            _t("いい", "ii", 5.5, 5.9, False, False),
+            _p("\n"),
+        ]
+        decide_ono_deletions(rl_stop)
+        kept_2 = "".join(it["orig"] for it in rl_stop if not it.get(F.ONO_DROPPED) and it["orig"] != "\n")
+        self.assertEqual(kept_2, "んちゅ、いい")
+
+        # 3) 行中与行尾的已标拟声：混合行内为保完整度不删除
+        rl_mid = [
+            _t("すごい", "sugoi", 1.0, 1.5, False, False),
+            _p("♡"),
+            _t("じゅ", "ju", 1.6, 2.5, True, True, "内部撕裂(1.1s)"),
+            _p("♡"),
+            _t("やば", "yaba", 2.6, 3.0, False, False),
+            _p("\n"),
+        ]
+        decide_ono_deletions(rl_mid)
+        kept_3 = "".join(it["orig"] for it in rl_mid if not it.get(F.ONO_DROPPED) and it["orig"] != "\n")
+        self.assertEqual(kept_3, "すごい♡じゅ♡やば")
+
+    def test_long_ono_clause_and_link_gap_tightening(self):
+        """5+ token 长拟声可进阶段一检测；纯拟声行内含拉伸/撕裂整行删；纯拟声连接点收紧至 3.0s。"""
+        from fa_asmr.text.ono_filter import mark_ono_candidates, decide_ono_deletions
+
+        # 1) 6 token 长拟声 じゅぶぶぶぶぶ 拉伸 6s -> 阶段一必须标记
+        rl = [
+            {"orig": "じゅ", "type": 3, "pron": "ju", "start": 1.0, "end": 1.2},
+            {"orig": "ぶ", "type": 3, "pron": "bu", "start": 1.2, "end": 1.4},
+            {"orig": "ぶ", "type": 3, "pron": "bu", "start": 1.4, "end": 1.6},
+            {"orig": "ぶ", "type": 3, "pron": "bu", "start": 1.6, "end": 4.8},
+            {"orig": "ぶ", "type": 3, "pron": "bu", "start": 4.8, "end": 5.5},
+            {"orig": "ぶ", "type": 3, "pron": "bu", "start": 5.5, "end": 7.0},
+            {"orig": "\n", "type": 0, "pron": ""},
+        ]
+        ar = [{"original_start": it["start"], "original_end": it["end"]} for it in rl if it.get("pron")]
+        tmap = {i: i for i in range(6)}
+        res = mark_ono_candidates(rl, ar, tmap)
+        self.assertEqual(res["marked"], 1)
+        self.assertTrue(rl[0].get(F.ONO_MARK))
+
+        # 2) 纯拟声行距前后实词 5.0s (> 3.0s) -> 悬空整段删；距实词 1.5s (<= 3.0s) -> 保留
+        rl_gap = [
+            {"orig": "いくよ", "type": 3, "pron": "ikuyo", "start": 1.0, "end": 2.0, F.CLAUSE_ONO: False},
+            {"orig": "\n", "type": 0, "pron": ""},
+            {"orig": "ちゅ", "type": 3, "pron": "chu", "start": 7.0, "end": 7.5, F.CLAUSE_ONO: True},
+            {"orig": "\n", "type": 0, "pron": ""},
+            {"orig": "ちゅ", "type": 3, "pron": "chu", "start": 13.0, "end": 13.5, F.CLAUSE_ONO: True},
+            {"orig": "\n", "type": 0, "pron": ""},
+            {"orig": "どう", "type": 3, "pron": "dou", "start": 15.0, "end": 15.6, F.CLAUSE_ONO: False},
+            {"orig": "\n", "type": 0, "pron": ""},
+        ]
+        decide_ono_deletions(rl_gap)
+        self.assertTrue(rl_gap[2].get(F.ONO_DROPPED))       # 距前 5.0s / 后 5.5s -> 删
+        self.assertFalse(rl_gap[4].get(F.ONO_DROPPED, False))  # 距后 1.5s <= 3.0s -> 留
+
+    def test_merge_short_local_mixed_ono_and_duration_caps(self):
+        """实词邻近小段正常拟声保持合并；长拟声串/拉伸拟声与实词断开；纯拟声和台词受总时长上限约束。"""
+        import fa_asmr.text.merge_short as ms
+
+        def _cl(orig, pron, st, en, chars, mark_reason=""):
+            tok = {
+                "orig": orig, "type": 3, "pron": pron,
+                "start": st, "end": en, F.KANA_N: chars,
+            }
+            if mark_reason:
+                tok[F.ONO_MARK] = True
+                tok[F.ONO_REASON] = mark_reason
+            return [tok, {"orig": "♡", "type": 0, "pron": ""}, {"orig": "\n", "type": 0, "pron": ""}]
+
+        def _lines(rl):
+            out, buf = [], []
+            for it in rl:
+                if it.get("orig") == "\n":
+                    s = "".join(buf).strip()
+                    if s:
+                        out.append(s)
+                    buf = []
+                else:
+                    buf.append(it.get("orig", ""))
+            return out
+
+        # 1) 紧贴实词的小段正常拟声（前挂 + 后挂）均保留合并
+        rl_small = (
+            _cl("ふふ", "fufu", 1.0, 1.6, 2)
+            + _cl("いい感じ", "iikanji", 1.8, 2.8, 4)
+            + _cl("あは", "aha", 3.0, 3.5, 2)
+        )
+        self.assertEqual(len(_lines(ms.merge_short_lines(rl_small))), 1)
+
+        # 2a) 长纯拟声串（受 ono_max_dur 拆出前段，仅紧贴实词的小段拟声与实词合并）
+        rl_long_pre = (
+            _cl("れろれろ", "rerorero", 1.0, 2.4, 4)
+            + _cl("じゅるる", "jururu", 2.6, 4.1, 4)
+            + _cl("はぁはぁ", "haahaa", 4.3, 5.2, 4)
+            + _cl("ヤバ", "yaba", 5.5, 6.0, 2)
+        )
+        lines_pre = _lines(ms.merge_short_lines(rl_long_pre))
+        self.assertEqual(len(lines_pre), 2)
+        self.assertEqual(lines_pre[-1], "はぁはぁ♡ ヤバ♡")
+
+        # 2b) 已经累积 >2.5s 的纯拟声段直接接实词 -> 在实词前硬断行，不埋没实词时间戳
+        rl_over_pre = (
+            _cl("れろれろ", "rerorero", 1.0, 2.4, 4)
+            + _cl("じゅるる", "jururu", 2.6, 4.1, 4)
+            + _cl("ヤバ", "yaba", 4.3, 4.8, 2)
+        )
+        lines_over = _lines(ms.merge_short_lines(rl_over_pre))
+        self.assertEqual(lines_over, ["れろれろ♡ じゅるる♡", "ヤバ♡"])
+
+        # 3) 实词后接严重拉伸拟声 -> 断开，不把 18s 坏拟声粘进台词尾
+        rl_bad_tail = (
+            _cl("もっと速く", "mottopace", 10.0, 12.0, 5)
+            + _cl("じゅるるる", "jurururu", 12.2, 30.3, 5, mark_reason="拉伸(18.1s)；内部撕裂(13.4s)")
+        )
+        lines_tail = _lines(ms.merge_short_lines(rl_bad_tail))
+        self.assertEqual(len(lines_tail), 2)
+        self.assertEqual(lines_tail[0], "もっと速く♡")
+
+        # 4) 纯拟声连续多句受 ono_max_dur=4.0s 上限约束，不会捏成 10s+ 巨块
+        rl_pure_ono = (
+            _cl("ちゅ", "chu", 1.0, 2.4, 2)
+            + _cl("はむ", "hamu", 2.6, 4.0, 2)
+            + _cl("れろ", "rero", 4.2, 5.6, 2)
+            + _cl("くちゅ", "kuchu", 5.8, 7.2, 3)
+        )
+        lines_ono = _lines(ms.merge_short_lines(rl_pure_ono))
+        self.assertGreaterEqual(len(lines_ono), 2)
+
+    def test_mark_ono_acoustic_low_score_and_clause_squeeze_repro_t4(self):
+        """复现 4 轨 04:40.90：几何时间正常但声学极低分/子句压扁的行首拟声被标记并剥离，清晰高分笑声不受误伤。"""
+        from fa_asmr.text.ono_filter import mark_ono_candidates, decide_ono_deletions
+
+        rl = [
+            # 行 1：清晰高分笑声 + 实词（应完整保留）
+            {"orig": "ふ", "type": 3, "pron": "fu", "start": 10.00, "end": 10.20},
+            {"orig": "ふ", "type": 3, "pron": "fu", "start": 10.22, "end": 10.42},
+            {"orig": "♡", "type": 0, "pron": ""},
+            {"orig": " ", "type": 0, "pron": ""},
+            {"orig": "上手", "type": 1, "pron": "jouzu", "start": 10.60, "end": 11.20},
+            {"orig": "\n", "type": 0, "pron": ""},
+            # 行 2：极低分 くちゅ…くちゅ♡ + 压扁低分 ちゅぷぅ… + 实词 いいよぉ♡（行首 3 个拟声应全部剥离）
+            {"orig": "く", "type": 3, "pron": "ku", "start": 20.90, "end": 20.98},
+            {"orig": "ちゅ", "type": 3, "pron": "chu", "start": 21.26, "end": 21.36},
+            {"orig": "…", "type": 0, "pron": ""},
+            {"orig": "く", "type": 3, "pron": "ku", "start": 21.62, "end": 21.72},
+            {"orig": "ちゅ", "type": 3, "pron": "chu", "start": 22.32, "end": 22.38},
+            {"orig": "♡", "type": 0, "pron": ""},
+            {"orig": "ちゅ", "type": 3, "pron": "chu", "start": 22.50, "end": 22.58},
+            {"orig": "ぷぅ", "type": 3, "pron": "puu", "start": 22.58, "end": 22.66},
+            {"orig": "…", "type": 0, "pron": ""},
+            {"orig": "いいよぉ", "type": 3, "pron": "iiyoo", "start": 23.16, "end": 23.60},
+            {"orig": "♡", "type": 0, "pron": ""},
+            {"orig": "\n", "type": 0, "pron": ""},
+        ]
+        scores_by_idx = {
+            0: -1.4, 1: -1.6, 4: -1.2,
+            6: -6.67, 7: -5.73,
+            9: -6.97, 10: -4.06,
+            12: -6.98, 13: -9.76,
+            15: -1.5,
+        }
+        ar, tmap = [], {}
+        for idx, sc in scores_by_idx.items():
+            tmap[len(ar)] = idx
+            ar.append({"original_start": rl[idx]["start"], "original_end": rl[idx]["end"], "score": sc})
+
+        mark_ono_candidates(rl, ar, tmap)
+        # 清晰高分 ふふ 不标
+        self.assertFalse(rl[0].get(F.ONO_MARK, False))
+        # 极低分 くちゅ / くちゅ / 压扁低分 ちゅぷぅ 全部标记
+        self.assertTrue(rl[6].get(F.ONO_MARK))
+        self.assertIn("声学低分", rl[6].get(F.ONO_REASON, ""))
+        self.assertTrue(rl[9].get(F.ONO_MARK))
+        self.assertTrue(rl[12].get(F.ONO_MARK))
+        self.assertIn("子句压扁", rl[12].get(F.ONO_REASON, ""))
+
+        decide_ono_deletions(rl)
+        lines, buf = [], []
+        for it in rl:
+            if it.get("orig") == "\n":
+                lines.append("".join(buf).strip())
+                buf = []
+            elif not it.get(F.ONO_DROPPED):
+                buf.append(it.get("orig", ""))
+        self.assertEqual(lines, ["ふふ♡ 上手", "いいよぉ♡"])
+
+    def test_kanji_ruby_standard_long_vowel_expands_to_two_mora(self):
+        """UniDic 汉字读音中的标准长音 ー（如 {上手|じょーず}/{最高|さいこー}）展开为 2 拍长音而非 5 连元音。"""
+        from fa_asmr.text import haruraw2norm as hn
+
+        toks1 = hn.process_haruhi_line("{上手|じょーず}", "jaen", 0, 1)
+        self.assertEqual([t["pron"] for t in toks1 if t.get("pron")], ["joo", "zu"])
+        toks2 = hn.process_haruhi_line("{最高|さいこー}", "jaen", 0, 1)
+        self.assertEqual([t["pron"] for t in toks2 if t.get("pron")], ["sa", "i", "koo"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -19,11 +19,12 @@
   ③ 输出：每个 LRC 行 = 若干连续子句，行间插 \\n
 
 **两个标准**（按两侧子句类型取上限）：
-  1. 两侧都是【易错拟声行】 -> ono_max_chars=40 / ono_max_gap=2.5（宽松）。
-     易错拟声无语义，合成更长的连续呻吟更连贯，也不切碎任何语义单位。
+  1. 两侧都是【易错拟声行】 -> ono_max_chars=18 / ono_max_gap=1.0 / ono_max_dur=4.0（紧凑短块，
+     避免捏出十几秒的巨型纯拟声段，使后续阶段三的连续拟声中间段裁剪能够正常生效）。
   2. 其余（任一侧**非**易错拟声行 —— 含台词行、含汉字行、含英文/数字行、
-     命中黑名单的实词行、任何非拟声行）-> max_chars=20 / max_gap=1.5（严格）。
-     含三种组合：非易错+非易错、非易错+易错、易错+非易错。
+     命中黑名单的实词行、任何非拟声行）-> max_chars=20 / max_gap=1.5 / max_dur=6.5。
+     其中「拟声 ↔ 实词」跨类型合并仅对靠近实词的小段正常拟声放行（<=10 字、<=2.5s、间距 <=1.2s），
+     禁止把长舔耳串或已严重拉伸/撕裂的坏拟声粘进实词行。
 
 纯函数，返回重排后的 result_list。
 """
@@ -345,6 +346,16 @@ def _clause_meta(result_list: List[Dict[str, Any]], s: int, e: int) -> Dict[str,
         and not has_ellipsis
         and any(c in _WEAK_COMMA_CHARS for c in tail_punct)
     )
+    has_severe_ono_mark = False
+    if easy:
+        for k in range(s, e):
+            it_k = result_list[k]
+            if it_k.get(F.ONO_MARK) and not it_k.get(F.ONO_DROPPED):
+                rsn = str(it_k.get(F.ONO_REASON, "") or "")
+                if ("拉伸" in rsn) or ("内部撕裂" in rsn):
+                    has_severe_ono_mark = True
+                    break
+    dur = (en - st) if (st is not None and en is not None and en >= st) else 0.0
     return {
         "s": s,
         "e": e,
@@ -352,6 +363,8 @@ def _clause_meta(result_list: List[Dict[str, Any]], s: int, e: int) -> Dict[str,
         "easy": easy,
         "st": st,
         "en": en,
+        "dur": dur,
+        "has_severe_ono_mark": has_severe_ono_mark,
         "has_script_nl": has_script_nl,
         "spk": spk,
         "first_spk": first_spk,
@@ -392,9 +405,14 @@ def merge_short_lines(
     result_list: List[Dict[str, Any]],
     max_chars: int = 20,
     max_gap: float = 1.5,
-    ono_max_chars: int = 40,
-    ono_max_gap: float = 2.5,
+    ono_max_chars: int = 18,
+    ono_max_gap: float = 1.0,
     forbidden_spans: Optional[List[tuple]] = None,
+    max_dur: float = 6.5,
+    ono_max_dur: float = 4.0,
+    mixed_ono_max_chars: int = 10,
+    mixed_ono_max_dur: float = 2.5,
+    mixed_ono_max_gap: float = 1.2,
 ) -> List[Dict[str, Any]]:
     """按【子句】重排字幕行（见模块文档）。
 
@@ -454,6 +472,11 @@ def merge_short_lines(
 
         cur_easy = metas[i]["easy"]
         cur_chars = metas[i]["chars"]
+        cur_st = metas[i]["st"]
+        cur_en = metas[i]["en"]
+        cur_has_severe_ono = metas[i]["has_severe_ono_mark"]
+        cur_tail_ono_chars = 0
+        cur_tail_ono_st: Optional[float] = None
 
         # 累积后续子句，直到超限
         while i + 1 < n:
@@ -533,7 +556,52 @@ def merge_short_lines(
             if gap > eff_lim_g:
                 break
 
-            # 判据 ②b（多人模式跨角色避让）：两子句间存在停顿且缝隙内夹着他方角色发言时禁止合并
+            # 判据 ②a：单条字幕总时长上限（防止慢语速/拟声把多句越合越长，如 10~27s 巨型字幕）
+            new_st = cur_st if cur_st is not None else m_next["st"]
+            new_en = m_next["en"] if m_next["en"] is not None else cur_en
+            lim_d = ono_max_dur if both_easy else max_dur
+            if new_st is not None and new_en is not None and (new_en - new_st) > lim_d:
+                break
+
+            # 判据 ②b（表达性句末 ♡ 停顿节制）：同台本行内带 ♡ 的多句短台词，有明显停顿且合计不短时断行
+            if (
+                not both_easy
+                and m_prev["has_expressive"]
+                and raw_gap > 0.75
+                and (cur_chars + m_next["chars"] > 12)
+            ):
+                break
+
+            # 判据 ②c（拟声 ↔ 实词小段局部合并）：保留靠近实词的小段拟声合并，严禁把长舔耳串或严重拉伸/撕裂的坏拟声粘进实词
+            if cur_easy and not nxt_easy:
+                # 纯拟声前挂到实词前：仅限短、紧、无严重拉伸/撕裂的小段拟声
+                cur_dur = (cur_en - cur_st) if (cur_st is not None and cur_en is not None) else 0.0
+                if (
+                    cur_has_severe_ono
+                    or cur_chars > mixed_ono_max_chars
+                    or cur_dur > mixed_ono_max_dur
+                    or raw_gap > mixed_ono_max_gap
+                ):
+                    break
+            elif not cur_easy and nxt_easy:
+                # 实词后挂拟声：仅限紧贴实词后的小段正常拟声（严禁把拉伸十几秒的舔耳声吸进台词尾巴）
+                nxt_dur = m_next["dur"]
+                tail_st = cur_tail_ono_st if cur_tail_ono_st is not None else m_next["st"]
+                tail_dur = (
+                    (m_next["en"] - tail_st)
+                    if (tail_st is not None and m_next["en"] is not None)
+                    else nxt_dur
+                )
+                if (
+                    m_next["has_severe_ono_mark"]
+                    or nxt_dur > mixed_ono_max_dur
+                    or raw_gap > mixed_ono_max_gap
+                    or (cur_tail_ono_chars + m_next["chars"]) > mixed_ono_max_chars
+                    or tail_dur > mixed_ono_max_dur
+                ):
+                    break
+
+            # 判据 ②d（多人模式跨角色避让）：两子句间存在停顿且缝隙内夹着他方角色发言时禁止合并
             if forbidden_spans and raw_gap >= 0.35:
                 t_a, t_b = m_prev["en"], m_next["st"]
                 if any(min(t_b, o_en) - max(t_a, o_st) >= 0.30 for o_st, o_en in forbidden_spans):
@@ -591,6 +659,20 @@ def merge_short_lines(
             # 合并：累积行的类型 = 所有子句都易错才算易错
             cur_end = ne
             cur_chars += m_next["chars"]
+            if cur_st is None:
+                cur_st = m_next["st"]
+            if m_next["en"] is not None:
+                cur_en = m_next["en"]
+            if m_next["has_severe_ono_mark"]:
+                cur_has_severe_ono = True
+            if not both_easy:
+                if nxt_easy:
+                    cur_tail_ono_chars += m_next["chars"]
+                    if cur_tail_ono_st is None:
+                        cur_tail_ono_st = m_next["st"]
+                else:
+                    cur_tail_ono_chars = 0
+                    cur_tail_ono_st = None
             cur_easy = both_easy
             i += 1
 
