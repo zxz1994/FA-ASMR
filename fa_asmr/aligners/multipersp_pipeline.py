@@ -12,6 +12,7 @@ import numpy as np
 import torch
 
 from fa_asmr.aligners.align_acoustic import FRAME_SEC
+from fa_asmr.aligners.align_post import extend_clause_tail_ends
 from fa_asmr.aligners.align_utils import _format_time
 from fa_asmr.text.clause import F
 from fa_asmr.aligners.multipersp_acoustic import (
@@ -72,6 +73,7 @@ def run_multiperspective_pipeline(
     enable_word_skip: bool = False,
     word_skip_token_penalty: float = 4.8,
     clause_surfaces: Optional[Sequence[str]] = None,
+    enable_tail_continuation: bool = True,
 ) -> Tuple[List[Dict[str, Any]], List[List[int]], Dict[str, Any]]:
     """执行四步多视角联合对齐，返回原生双视角 flat_A / flat_B 及其元信息。"""
     def log(msg: str) -> None:
@@ -152,6 +154,7 @@ def run_multiperspective_pipeline(
             word_skip_token_penalty=word_skip_token_penalty,
             acoustic_ctx=ctx_side,
             clause_surfaces=[clause_surfaces[i] if i < len(clause_surfaces) else "" for i in indices],
+            enable_tail_continuation=False,
         )
         by_clause = dict(zip(indices, _group_results_by_clause(tokens, flat)))
         for ci, results in by_clause.items():
@@ -710,6 +713,25 @@ def run_multiperspective_pipeline(
                     {"token": t, "score": 0.0, "skipped": True, "ono_skipped": True, "line_index": ci}
                     for t in alignment_tokens[ci]
                 )
+        if enable_tail_continuation:
+            ctx_side = ctx_A if side == "A" else ctx_B
+            tail_stats = extend_clause_tail_ends(
+                results=flat_side,
+                emission_L=ctx_side.get("emission_L"),
+                emission_R=ctx_side.get("emission_R"),
+                rms_l=ctx_side.get("rms_l"),
+                rms_r=ctx_side.get("rms_r"),
+                tok_dict=tok_dict,
+                blank=int(ctx_side.get("blank", 0)),
+                ignored_classes=ctx_side.get("ignored_classes", ()),
+                clause_speakers=clause_speakers,
+                frame_duration=FRAME_SEC,
+            )
+            if tail_stats["extended_clauses"] > 0:
+                log(
+                    f"  [拖尾延续·视角{side}] 已延续 {tail_stats['extended_clauses']} 句句尾长音"
+                    f"（累计 +{tail_stats['total_added_sec']:.2f}s，最大 +{tail_stats['max_added_sec']:.2f}s）"
+                )
         flat_by_side[side] = flat_side
 
     dur_A_sec = float(coop_A_np.shape[0] * FRAME_SEC)
@@ -961,6 +983,7 @@ def align_multiperspective_joint(
     enable_word_skip: bool = False,
     word_skip_token_penalty: float = 4.8,
     clause_surfaces: Optional[Sequence[str]] = None,
+    enable_tail_continuation: bool = True,
 ) -> Tuple[List[Dict[str, Any]], List[List[int]], Dict[str, Any]]:
     """从两个视角的音频文件提取声学上下文（含 STFT 立体声波），并执行四步多视角动态联合对齐。"""
     def log(msg: str) -> None:
@@ -1004,4 +1027,5 @@ def align_multiperspective_joint(
         enable_word_skip=enable_word_skip,
         word_skip_token_penalty=word_skip_token_penalty,
         clause_surfaces=clause_surfaces,
+        enable_tail_continuation=enable_tail_continuation,
     )

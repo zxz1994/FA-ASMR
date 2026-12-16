@@ -14,6 +14,7 @@ from fa_asmr.aligners.align_acoustic import (
     build_next_stable_silence_end,
     compute_track_noise_floor,
 )
+from fa_asmr.aligners.align_post import extend_clause_tail_ends
 from fa_asmr.aligners.align_utils import (
     _PUNCT_RE,
     _format_time,
@@ -1282,6 +1283,7 @@ def align_multispeaker_or_reordered(
     enable_word_skip: bool = False,
     word_skip_token_penalty: float = 4.8,
     clause_surfaces: Optional[Sequence[str]] = None,
+    enable_tail_continuation: bool = True,
 ) -> Tuple[List[Dict[str, Any]], List[List[int]]]:
     """多人分链与乱序重排主入口（仅在用户开启多人/乱序模式时调用）。"""
     def log(msg: str):
@@ -1875,6 +1877,24 @@ def align_multispeaker_or_reordered(
         flat_out: List[Dict[str, Any]] = []
         for ci in range(n_clauses):
             flat_out.extend(merged_clause_map[ci])
+        if enable_tail_continuation:
+            tail_stats = extend_clause_tail_ends(
+                results=flat_out,
+                emission_L=acoustic_ctx.get("emission_L"),
+                emission_R=acoustic_ctx.get("emission_R"),
+                rms_l=acoustic_ctx.get("rms_l"),
+                rms_r=acoustic_ctx.get("rms_r"),
+                tok_dict=acoustic_ctx["tokenizer"].dictionary,
+                blank=int(acoustic_ctx.get("blank", 0)),
+                ignored_classes=acoustic_ctx.get("ignored_classes", ()),
+                clause_speakers=clause_speakers,
+                frame_duration=FRAME_SEC,
+            )
+            if tail_stats["extended_clauses"] > 0:
+                log(
+                    f"  [拖尾延续] 已延续 {tail_stats['extended_clauses']} 句句尾长音"
+                    f"（累计 +{tail_stats['total_added_sec']:.2f}s，最大 +{tail_stats['max_added_sec']:.2f}s）"
+                )
         return flat_out, final_streams
 
     # ── 情况 B：无显式角色标记的乱序台本（如已剥除角色前缀的多人混音台本） ──
@@ -1924,6 +1944,24 @@ def align_multispeaker_or_reordered(
     flat_out = []
     for ci in all_clause_indices:
         flat_out.extend(rescued_map[ci])
+    if enable_tail_continuation:
+        tail_stats = extend_clause_tail_ends(
+            results=flat_out,
+            emission_L=acoustic_ctx.get("emission_L"),
+            emission_R=acoustic_ctx.get("emission_R"),
+            rms_l=acoustic_ctx.get("rms_l"),
+            rms_r=acoustic_ctx.get("rms_r"),
+            tok_dict=acoustic_ctx["tokenizer"].dictionary,
+            blank=int(acoustic_ctx.get("blank", 0)),
+            ignored_classes=acoustic_ctx.get("ignored_classes", ()),
+            clause_speakers=clause_speakers,
+            frame_duration=FRAME_SEC,
+        )
+        if tail_stats["extended_clauses"] > 0:
+            log(
+                f"  [拖尾延续] 已延续 {tail_stats['extended_clauses']} 句句尾长音"
+                f"（累计 +{tail_stats['total_added_sec']:.2f}s，最大 +{tail_stats['max_added_sec']:.2f}s）"
+            )
     return flat_out, streams
 
 

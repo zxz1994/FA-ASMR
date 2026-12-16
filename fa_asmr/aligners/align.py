@@ -31,7 +31,7 @@ from fa_asmr.aligners.align_utils import (
     find_subclause_ii_folds,
     _format_time,
 )
-from fa_asmr.aligners.align_post import _post_process_tokens
+from fa_asmr.aligners.align_post import _post_process_tokens, extend_clause_tail_ends
 from fa_asmr.aligners.align_trellis import ConstrainedCTCAligner
 logger = logging.getLogger(__name__)
 
@@ -275,6 +275,26 @@ def align_audio_with_text(
         silence_threshold_db=silence_thresh,
         enable_silence_snap=enable_silence_snap,
     )
+
+    if kwargs.get("enable_tail_continuation", True):
+        tail_stats = extend_clause_tail_ends(
+            results=results,
+            emission_L=emission_L,
+            emission_R=emission_R,
+            rms_l=rms_l,
+            rms_r=rms_r,
+            tok_dict=tokenizer.dictionary,
+            blank=blank,
+            ignored_classes=ignored_classes,
+            floor_l=floor_l,
+            floor_r=floor_r,
+            frame_duration=FRAME_SEC,
+        )
+        if tail_stats["extended_clauses"] > 0 and log_callback:
+            log_callback(
+                f"  [拖尾延续] 已延续 {tail_stats['extended_clauses']} 句句尾长音"
+                f"（累计 +{tail_stats['total_added_sec']:.2f}s，最大 +{tail_stats['max_added_sec']:.2f}s）"
+            )
 
     for r in results:
         if r.get("original_start") is not None:
