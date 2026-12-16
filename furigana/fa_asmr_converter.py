@@ -1116,10 +1116,10 @@ class RubyAnnotator:
             adj_stem = self._probe_adj_stem(surface)
             if adj_stem is not None:
                 return adj_stem
-            # 2b) 动词词干被 っ 截断导致 UniDic 返回终结形（如 聞っ→きく 应为 き）
-            if pos1 == "動詞":
+            # 2b) 动词词干被 っ 截断导致 UniDic 返回终结形或连用形名词（如 聞っ→きく / unidic_lite 名詞「聞き」きき，均应为 き）
+            if pos1 in ("動詞", "名詞"):
                 rh = self._kata_to_hira(reading_kata)
-                if len(rh) >= 2 and rh[-1] in "うくぐすずつぬぶむる":
+                if len(rh) >= 2 and rh[-1] in "うくぐすずつぬぶむるいきぎしじちにちびみり":
                     try:
                         v_words = list(self._tagger(surface + "く"))
                     except Exception:
@@ -1128,7 +1128,7 @@ class RubyAnnotator:
                         vr = self._get_fugashi_reading(v_words[0])
                         if vr:
                             vr_h = self._kata_to_hira(vr)
-                            if vr_h == rh and vr_h.endswith("く") and len(vr_h) >= 2:
+                            if vr_h.endswith("く") and len(vr_h) >= 2 and rh in (vr_h, vr_h[:-1] + "き"):
                                 return vr_h[:-1]
         elif (
             0x3041 <= ord(nxt) <= 0x3096
@@ -1152,17 +1152,32 @@ class RubyAnnotator:
 
     def _probe_adj_stem(self, kanji_char: str) -> "str | None":
         """试探「单汉字+い」是否为标准形容词，若是则返回其平假名词干（如 固→かた、深→ふか）。"""
+        adj_surface = kanji_char + "い"
+        # 优先复用 overrides.json 权威词条（规避 unidic_lite 单独查「深い」误命中连浊词条 ブカイ）
+        ov_phrase = self._VERIFIED_PHRASE_OVERRIDES.get(adj_surface)
+        if ov_phrase:
+            m_ov = re.match(r"^\{([^|]+)\|([^}]+)\}い$", ov_phrase)
+            if m_ov and m_ov.group(1) == kanji_char and m_ov.group(2):
+                return m_ov.group(2)
+        ov_word = self._VERIFIED_OVERRIDES.get(adj_surface)
+        if ov_word and ov_word.endswith("い") and len(ov_word) >= 2:
+            return ov_word[:-1]
         if self._tagger is None:
             return None
         try:
-            adj_words = list(self._tagger(kanji_char + "い"))
+            adj_words = list(self._tagger(adj_surface))
         except Exception:
             return None
         if len(adj_words) == 1:
             aw = adj_words[0]
-            apos = getattr(getattr(aw, "feature", None), "pos1", None)
+            feat = getattr(aw, "feature", None)
+            apos = getattr(feat, "pos1", None)
             aread = self._get_fugashi_reading(aw)
             if apos == "形容詞" and aread:
+                # 若 unidic_lite 返回连浊读音（如 ブカイ），优先取词条本形读音 lForm（フカイ）
+                lform = getattr(feat, "lForm", None)
+                if lform and lform != "*" and lform.endswith("イ") and len(lform) == len(aread):
+                    aread = lform
                 aread_hira = self._kata_to_hira(aread)
                 if aread_hira.endswith("い") and len(aread_hira) >= 2:
                     return aread_hira[:-1]
