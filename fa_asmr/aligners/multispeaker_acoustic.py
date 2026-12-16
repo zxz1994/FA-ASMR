@@ -27,6 +27,10 @@ from fa_asmr.aligners.align_utils import (
     _format_time,
     find_subclause_ii_folds,
 )
+from fa_asmr.aligners.align_trellis import (
+    build_blank_separation_arrays,
+    compute_phone_continuing_mask,
+)
 from fa_asmr.aligners.multispeaker_decoder import MultiSpeakerCTCAligner
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -858,6 +862,8 @@ def _align_clauses_with_context(
     clause_surfaces: Optional[Sequence[str]] = None,
     clause_speakers: Optional[Sequence[Any]] = None,
     log_callback: Optional[Callable[[str], None]] = None,
+    enable_blank_separation: bool = True,
+    blank_sep_penalty: float = 2.2,
 ) -> List[Dict[str, Any]]:
     """使用预提取的 acoustic_ctx 对给定的 text_tokens 执行全局 CTC 对齐。"""
     tokenizer = acoustic_ctx["tokenizer"]
@@ -973,6 +979,30 @@ def _align_clauses_with_context(
                 skip_prev_state[2 * _en_t] = np.int32(2 * _st_t)
                 skip_penalty[2 * _en_t] = np.float32((_en_t - _st_t) * word_skip_token_penalty)
 
+    min_blank_sep_frames = None
+    sep_phoneme_id = None
+    phone_continuing_mask = None
+    eff_blank_sep_penalty = 0.0
+    if enable_blank_separation and float(blank_sep_penalty) > 0.0:
+        min_blank_sep_frames, sep_phoneme_id = build_blank_separation_arrays(
+            targets=targets,
+            ono_clause_flags=ono_clause_flags,
+        )
+        if bool((min_blank_sep_frames > 0).any()):
+            eff_blank_sep_penalty = float(blank_sep_penalty)
+            if bool((sep_phoneme_id >= 0).any()):
+                em_for_sep = (
+                    emission_for_align.detach().cpu().numpy()
+                    if hasattr(emission_for_align, "detach")
+                    else np.asarray(emission_for_align, dtype=np.float32)
+                )
+                phone_continuing_mask = compute_phone_continuing_mask(
+                    em_for_sep,
+                    speech_frame_mask=acoustic_ctx.get("speech_frame_mask"),
+                    blank=blank,
+                    ignored_classes=ignored_classes,
+                )
+
     grouped_spans = aligner(
         emission_for_align,
         targets,
@@ -988,6 +1018,10 @@ def _align_clauses_with_context(
         filler_frame_logp=filler_frame_logp,
         skip_prev_state=skip_prev_state,
         skip_penalty=skip_penalty,
+        min_blank_sep_frames=min_blank_sep_frames,
+        sep_phoneme_id=sep_phoneme_id,
+        phone_continuing_mask=phone_continuing_mask,
+        blank_sep_penalty=eff_blank_sep_penalty,
     )
 
     mono_rms = acoustic_ctx["mono_rms"]
@@ -1225,6 +1259,8 @@ def _align_subset_clauses(
     clause_surfaces: Optional[Sequence[str]] = None,
     clause_speakers: Optional[Sequence[Any]] = None,
     log_callback: Optional[Callable[[str], None]] = None,
+    enable_blank_separation: bool = True,
+    blank_sep_penalty: float = 2.2,
 ) -> Dict[int, List[Dict[str, Any]]]:
     if not sub_indices:
         return {}
@@ -1251,6 +1287,8 @@ def _align_subset_clauses(
         clause_surfaces=sub_surfaces,
         clause_speakers=sub_spk,
         log_callback=log_callback,
+        enable_blank_separation=enable_blank_separation,
+        blank_sep_penalty=blank_sep_penalty,
     )
     grouped = _group_results_by_clause(sub_tokens, sub_res)
     out: Dict[int, List[Dict[str, Any]]] = {}

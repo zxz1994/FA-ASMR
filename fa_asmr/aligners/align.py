@@ -32,7 +32,11 @@ from fa_asmr.aligners.align_utils import (
     _format_time,
 )
 from fa_asmr.aligners.align_post import _post_process_tokens, extend_clause_tail_ends
-from fa_asmr.aligners.align_trellis import ConstrainedCTCAligner
+from fa_asmr.aligners.align_trellis import (
+    ConstrainedCTCAligner,
+    build_blank_separation_arrays,
+    compute_phone_continuing_mask,
+)
 logger = logging.getLogger(__name__)
 
 ROOT_DIR = (
@@ -246,6 +250,25 @@ def align_audio_with_text(
             discount=float(kwargs.get("boundary_discount", 4.0)),
         )
 
+    min_blank_sep_frames = None
+    sep_phoneme_id = None
+    phone_continuing_mask = None
+    blank_sep_penalty = 0.0
+    if kwargs.get("enable_blank_separation", True):
+        min_blank_sep_frames, sep_phoneme_id = build_blank_separation_arrays(
+            targets=targets,
+            ono_clause_flags=_ono_clause_flags,
+        )
+        if bool((min_blank_sep_frames > 0).any()):
+            blank_sep_penalty = float(kwargs.get("blank_sep_penalty", 2.2))
+            if bool((sep_phoneme_id >= 0).any()):
+                phone_continuing_mask = compute_phone_continuing_mask(
+                    emission_for_align.numpy(),
+                    speech_frame_mask=speech_frame_mask,
+                    blank=blank,
+                    ignored_classes=ignored_classes,
+                )
+
     grouped_spans = aligner(
         emission_for_align,
         targets,
@@ -257,6 +280,10 @@ def align_audio_with_text(
         head_standalone_n_flag=head_standalone_n_flag,
         ono_token_mask=ono_flags,
         ono_score_scale=float(kwargs.get("ono_score_scale", 1.0)),
+        min_blank_sep_frames=min_blank_sep_frames,
+        sep_phoneme_id=sep_phoneme_id,
+        phone_continuing_mask=phone_continuing_mask,
+        blank_sep_penalty=blank_sep_penalty,
     )
     if n_adj > 0 and log_callback:
         log_callback(
