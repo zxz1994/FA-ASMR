@@ -416,6 +416,7 @@ def align_audio_with_text(
             for r in results:
                 if r.get("line_index") in _all_skipped:
                     r["skipped"] = True
+                    r["skip_reason"] = "word" if r["line_index"] in _skipped_word_lines else "ono"
             if log_callback:
                 if _skipped_word_lines:
                     _skip_samples = []

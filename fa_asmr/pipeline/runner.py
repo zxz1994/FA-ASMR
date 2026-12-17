@@ -861,6 +861,7 @@ def run_pipeline(
                 blank_punct_mask=blank_punct_mask,
                 line_group=line_group,
                 ono_clause_flags=ono_clause_flags,
+                enable_ono_skip=enable_ono_gate,
                 log_callback=log,
                 diagnostics_out=_align_diag,
                 clause_surfaces=clause_surfaces,

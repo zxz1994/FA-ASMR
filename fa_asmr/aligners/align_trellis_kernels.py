@@ -423,6 +423,24 @@ if _HAS_NUMBA:
                             b_gap = g2
                             b_hguard = hg2
 
+                    # 相邻备选读音可直接相接。重复音素和强制分隔仍须经过入口 blank。
+                    if (is_nb_a and 0 < ps_a < states_main
+                            and (not has_blank_sep or state_min_sep[ps_a] == 0)):
+                        for m in range(2):
+                            pm = alt_merge_prev1[ps_a] if m == 0 else alt_merge_prev2[ps_a]
+                            if pm < 0 or labels[pm] == labels[sa]:
+                                continue
+                            vm = prev_dp[pm] - ent_a
+                            if vm > b_val:
+                                b_val = vm
+                                b_move = 4 + m
+                                b_d = 1
+                                b_gap = prev_clause_gap[pm]
+                                b_hguard = 0
+                                if (has_head_token_silence_penalty and tok_a >= 0
+                                        and head_token_silence_penalty[tok_a] > np.float32(0.0)):
+                                    b_hguard = head_sil_end_t
+
                     ca = state_cost[sa] if is_speech else np.float32(0.0)
                     pos_ca = np.float32(0.0)
                     if (has_head_token_silence_penalty and is_nb_a
@@ -472,10 +490,10 @@ if _HAS_NUMBA:
                     curr_s = int(alt_prev2[curr_s - states_main])
             elif has_skip and move == 3:
                 curr_s = int(skip_prev_state[curr_s])
-            elif has_alt and move == 4:
-                curr_s = int(alt_merge_prev1[curr_s])
-            elif has_alt and move == 5:
-                curr_s = int(alt_merge_prev2[curr_s])
+            elif has_alt and (move == 4 or move == 5):
+                # 备选首音素借用入口 blank 的汇合表，不消耗该 blank 帧。
+                entry = curr_s if curr_s < states_main else int(alt_prev1[curr_s - states_main])
+                curr_s = int(alt_merge_prev1[entry] if move == 4 else alt_merge_prev2[entry])
             if curr_s < 0:
                 curr_s = 0
             path[t - 1] = curr_s
@@ -885,6 +903,24 @@ if _HAS_NUMBA:
                             b_gap = g2
                             b_hguard = hg2
 
+                    # 相邻备选读音可直接相接。重复音素和强制分隔仍须经过入口 blank。
+                    if (is_nb_a and 0 < ps_a < states_main
+                            and (not has_blank_sep or state_min_sep[ps_a] == 0)):
+                        for m in range(2):
+                            pm = alt_merge_prev1[ps_a] if m == 0 else alt_merge_prev2[ps_a]
+                            if pm < 0 or labels[pm] == labels[sa]:
+                                continue
+                            vm = prev_dp[pm] - ent_a
+                            if vm > b_val:
+                                b_val = vm
+                                b_move = 4 + m
+                                b_d = 1
+                                b_gap = prev_clause_gap[pm]
+                                b_hguard = 0
+                                if (has_head_token_silence_penalty and tok_a >= 0
+                                        and head_token_silence_penalty[tok_a] > np.float32(0.0)):
+                                    b_hguard = head_sil_end_t
+
                     ca = state_cost[sa] if is_speech else np.float32(0.0)
                     pos_ca = np.float32(0.0)
                     if (has_head_token_silence_penalty and is_nb_a
@@ -934,10 +970,10 @@ if _HAS_NUMBA:
                     curr_s = int(alt_prev2[curr_s - states_main])
             elif has_skip and move == 3:
                 curr_s = int(skip_prev_state[curr_s])
-            elif has_alt and move == 4:
-                curr_s = int(alt_merge_prev1[curr_s])
-            elif has_alt and move == 5:
-                curr_s = int(alt_merge_prev2[curr_s])
+            elif has_alt and (move == 4 or move == 5):
+                # 备选首音素借用入口 blank 的汇合表，不消耗该 blank 帧。
+                entry = curr_s if curr_s < states_main else int(alt_prev1[curr_s - states_main])
+                curr_s = int(alt_merge_prev1[entry] if move == 4 else alt_merge_prev2[entry])
             if curr_s < 0:
                 curr_s = 0
             path[t - 1] = curr_s

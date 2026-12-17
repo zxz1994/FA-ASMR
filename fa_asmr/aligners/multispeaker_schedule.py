@@ -93,12 +93,16 @@ def _score_clause_phoneme_lr_diff(
         if not (np.isfinite(cur_st) and np.isfinite(cur_en)):
             continue
 
-        cleaned = _PUNCT_RE.sub("", t_str)
-        ch_ids = [
-            int(tok_dict[ch])
-            for ch in cleaned
-            if ch in tok_dict and int(tok_dict[ch]) != blank_id and int(tok_dict[ch]) not in ignored
-        ]
+        if r_tok.get("_alt_pron"):
+            # 短读音的空显示槽没有对应音素，不应降低覆盖率。
+            ch_ids = [tid for tid, _, _ in r_tok["_phone_spans"]]
+        else:
+            cleaned = _PUNCT_RE.sub("", t_str)
+            ch_ids = [
+                int(tok_dict[ch])
+                for ch in cleaned
+                if ch in tok_dict and int(tok_dict[ch]) != blank_id and int(tok_dict[ch]) not in ignored
+            ]
         if ch_ids and j not in folded_second:
             total_units += 1
 
@@ -1451,6 +1455,7 @@ def align_multispeaker_or_reordered(
             blank_punct_mask=blank_punct_mask,
             line_group=line_group,
             ono_clause_flags=ono_clause_flags,
+            enable_ono_skip=enable_ono_gate,
             log_callback=log_callback,
             diagnostics_out=diagnostics_out,
             clause_alt_prons=clause_alt_prons,

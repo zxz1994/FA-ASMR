@@ -1916,6 +1916,8 @@ def _joint_realign_shared_run(
         enable_silence_snap=False,
         acoustic_ctx=sub_ctx,
         custom_emission_2d=torch.from_numpy(em_joint),
+        # 已裁成局部坐标，标明窗口以便不可达时放弃本次联合候选。
+        frame_window=(0, L),
         enable_ono_skip=False,
         enable_word_skip=False,
         clause_surfaces=clause_surfaces,

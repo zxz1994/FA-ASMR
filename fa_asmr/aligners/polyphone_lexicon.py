@@ -154,36 +154,10 @@ def _collect_overridden_keys(
     """从规范化后的 ruby_map 提取全局与按行覆写过的表层汉字集合。"""
     if not isinstance(ruby_map, dict):
         return set(), {}
-    global_ov: Set[str] = set()
-    by_line_ov: Dict[int, Set[str]] = {}
+    from fa_asmr.pipeline.ruby import resolve_ruby_map_for_script
 
-    g = ruby_map.get("global")
-    if isinstance(g, dict):
-        global_ov.update(str(k) for k in g.keys())
-
-    bf = ruby_map.get("by_file")
-    if isinstance(bf, dict) and script_path:
-        import os
-        base = os.path.basename(script_path)
-        stem = os.path.splitext(base)[0]
-        for fk, fval in bf.items():
-            if not isinstance(fval, dict):
-                continue
-            fks = str(fk)
-            if fks in (base, stem) or (fks and fks in stem):
-                fg = fval.get("global")
-                if isinstance(fg, dict):
-                    global_ov.update(str(k) for k in fg.keys())
-                bl = fval.get("by_line")
-                if isinstance(bl, dict):
-                    for lno_k, ldict in bl.items():
-                        try:
-                            lno_i = int(lno_k)
-                        except (TypeError, ValueError):
-                            continue
-                        if isinstance(ldict, dict):
-                            by_line_ov.setdefault(lno_i, set()).update(str(k) for k in ldict.keys())
-    return global_ov, by_line_ov
+    resolved = resolve_ruby_map_for_script(ruby_map, script_path)
+    return set(resolved["global"]), {ln: set(words) for ln, words in resolved["by_line"].items()}
 
 
 def extract_clause_alt_prons(

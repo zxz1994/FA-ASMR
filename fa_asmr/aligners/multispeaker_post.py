@@ -21,16 +21,19 @@ def apply_skipped_ono_marks(
     alignment_results: Sequence[Dict[str, Any]],
     token_to_index_map: Dict[int, int],
 ) -> int:
-    """将被 Viterbi 跳过弧 (skipped=True) 跳过的易错拟声子句在 result_list 中标为 ONO_DROPPED；
+    """将被 Viterbi 跳过的子句标为 ONO_DROPPED，未发音实词不参与夹心保护。
     但对于同台本行内严格夹在两段已对齐存活内容之间的“句中夹心 ono”（且间距 <= 4.5s），
     保留其显示并以内插边界时间护送，防止整句话被挖空。
     """
     skipped_ri_set: Set[int] = set()
+    skipped_words: Set[int] = set()
     for fi, r in enumerate(alignment_results):
         if r.get("skipped"):
             ri = token_to_index_map.get(fi)
             if ri is not None and 0 <= ri < len(result_list):
                 skipped_ri_set.add(ri)
+                if r.get("skip_reason") == "word":
+                    skipped_words.add(ri)
 
     if not skipped_ri_set:
         return 0
@@ -72,7 +75,8 @@ def apply_skipped_ono_marks(
                             break
                     l_anchor = max((a for a in timed_alive if a < run_skips[0]), default=None)
                     r_anchor = min((a for a in timed_alive if a > run_skips[-1]), default=None)
-                    if l_anchor is not None and r_anchor is not None:
+                    run_skips = [ri for ri in run_skips if ri not in skipped_words]
+                    if run_skips and l_anchor is not None and r_anchor is not None:
                         spk_l = result_list[l_anchor].get(F.SPK)
                         spk_r = result_list[r_anchor].get(F.SPK)
                         same_spk = (spk_l == spk_r) or (not spk_l) or (not spk_r)

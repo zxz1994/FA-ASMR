@@ -207,6 +207,7 @@ def _post_process_tokens(
         # 逐 token 真实物理时间映射（短句句首 ii 紧耦合平分，多音素 token 跨度聚合，其余保留 CTC 真实发音起止与声学时长）
         for j in range(n_raw):
             tok_score = None
+            branch_phones = None
             if is_gasp:
                 tok_s = st
                 tok_e = en
@@ -223,7 +224,13 @@ def _post_process_tokens(
                     tok_e = float(spans[en_id - 1].end) * frame_duration
                     # 多音素 token 的置信度取跨度内最弱一帧（最不利原则）：
                     # 只要有一个音素塌陷，整 token 不可信。
-                    tok_score = float(min(s.score for s in spans[st_id:en_id]))
+                    unit_spans = spans[st_id:en_id]
+                    tok_score = float(min(s.score for s in unit_spans))
+                    if any(hasattr(s, "branch_phones") for s in unit_spans):
+                        branch_phones = tuple(
+                            phone for s in unit_spans
+                            for phone in getattr(s, "branch_phones", ((s.token, s.start, s.end),))
+                        )
 
                     # 方案 1：元音起振点反向锚定法 (Vowel Onset Time Back-Tracking)
                     # 若假名音节包含辅音声母 + 韵母元音，辅音起点严格受限于元音起振点前生理上限 max_lead 秒，
@@ -235,7 +242,8 @@ def _post_process_tokens(
                         if ch in {"a", "i", "u", "e", "o"}:
                             first_vowel_offset = k
                             break
-                    if first_vowel_offset > 0 and (st_id + first_vowel_offset) < len(spans):
+                    # 主读音的辅音长度和元音位置不能用于裁剪胜出的备选读音。
+                    if branch_phones is None and first_vowel_offset > 0 and (st_id + first_vowel_offset) < len(spans):
                         v_span = spans[st_id + first_vowel_offset]
                         vowel_onset = float(v_span.start) * frame_duration
                         c_str = "".join(chars[:first_vowel_offset])
@@ -276,6 +284,9 @@ def _post_process_tokens(
                 # 用 0.0 占位（gasps 走独立的物理吸附判定，不经守门器）。
                 "score": (tok_score if tok_score is not None else 0.0),
             })
+            if branch_phones is not None:
+                raw_results[-1]["_alt_pron"] = True
+                raw_results[-1]["_phone_spans"] = branch_phones
 
     return raw_results
 
@@ -431,7 +442,7 @@ def extend_clause_tail_ends(
                         eval_frames.append((tid_i, int(ps), int(pe)))
                         last_tid = tid_i
                         last_tok_idx = i
-            else:
+            elif not r.get("_alt_pron"):
                 cleaned = _PUNCT_RE.sub("", str(r.get("token", ""))).lower()
                 cids = [int(tok_dict[ch]) for ch in cleaned if ch in tok_dict and int(tok_dict[ch]) in id_to_col]
                 if cids:

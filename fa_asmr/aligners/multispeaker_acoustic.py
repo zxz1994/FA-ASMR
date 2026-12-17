@@ -29,6 +29,7 @@ from fa_asmr.aligners.align_utils import (
     find_subclause_ii_folds,
 )
 from fa_asmr.aligners.align_trellis import (
+    NoCTCPathError,
     build_blank_separation_arrays,
     compute_phone_continuing_mask,
 )
@@ -44,7 +45,11 @@ def _unmasked_clause_mean_score(
     orig_coop_np: np.ndarray,
     tok_dict: Dict[str, int],
 ) -> float:
-    """在未遮罩原始 CTC 概率图上计算子句真实平均得分，多字符音节按帧比例切分。"""
+    """在未遮罩的 CTC 概率图上比较候选窗口，统一以台本读音为准。
+
+    不同窗口可能选中不同备选读音。保持相同的音素序列和权重，避免仅因
+    切读改变整块候选的排序。左右耳归属另用实际命中的 _phone_spans。
+    """
     vals: List[float] = []
     T_max = int(orig_coop_np.shape[0])
     for r in cl_res:
@@ -1530,6 +1535,7 @@ def _align_clauses_with_context(
             for r in results:
                 if r.get("line_index") in _skipped_lines:
                     r["skipped"] = True
+                    r["skip_reason"] = "word" if r["line_index"] in _skipped_word_lines else "ono"
         if _skipped_word_lines and log_callback:
             for _wli in _skipped_word_lines:
                 txt = clause_surfaces[_wli] if clause_surfaces and _wli < len(clause_surfaces) else (
@@ -1583,6 +1589,15 @@ def _align_clauses_with_context(
             _st_id, _en_id = _ranges[_ci_k]
             _u_st_s = float(_r["original_start"])
             _u_en_s = float(_r["original_end"])
+            if _r.get("_alt_pron"):
+                # 分支可能增减音素，只平移真实帧，不能按主读音槽位二次裁剪。
+                _r["_phone_spans"] = tuple(
+                    (tid, ps + _win_f_lo, pe + _win_f_lo)
+                    for tid, ps, pe in _r["_phone_spans"] if tid != blank and tid not in _ignored_set
+                )
+                offset = _win_f_lo * FRAME_SEC
+                _r["_phone_spans_ref"] = (_u_st_s + offset, _u_en_s + offset)
+                continue
             _full_en_s = _u_en_s
             if _j in _first_to_second:
                 _j2 = _first_to_second[_j]
@@ -1753,29 +1768,34 @@ def _align_subset_clauses(
     sub_surfaces = [clause_surfaces[i] if i < len(clause_surfaces) else "" for i in sub_indices] if clause_surfaces else None
     sub_spk = [clause_speakers[i] if i < len(clause_speakers) else () for i in sub_indices] if clause_speakers else None
 
-    sub_res = _align_clauses_with_context(
-        text_tokens=sub_tokens,
-        line_group=sub_groups,
-        ono_clause_flags=sub_ono,
-        acoustic_ctx=acoustic_ctx,
-        enable_silence_snap=enable_silence_snap,
-        custom_emission_2d=custom_emission_2d,
-        enable_inter_line_filler=enable_inter_line_filler,
-        inter_line_filler_margin=inter_line_filler_margin,
-        enable_ono_skip=enable_ono_skip,
-        ono_skip_token_penalty=ono_skip_token_penalty,
-        filler_frame_logp=filler_frame_logp,
-        enable_word_skip=enable_word_skip,
-        word_skip_token_penalty=word_skip_token_penalty,
-        clause_surfaces=sub_surfaces,
-        clause_speakers=sub_spk,
-        log_callback=log_callback,
-        enable_blank_separation=enable_blank_separation,
-        blank_sep_penalty=blank_sep_penalty,
-        sub_clause_indices=sub_indices,
-        frame_window=frame_window,
-        use_parallel_viterbi=use_parallel_viterbi,
-    )
+    try:
+        sub_res = _align_clauses_with_context(
+            text_tokens=sub_tokens,
+            line_group=sub_groups,
+            ono_clause_flags=sub_ono,
+            acoustic_ctx=acoustic_ctx,
+            enable_silence_snap=enable_silence_snap,
+            custom_emission_2d=custom_emission_2d,
+            enable_inter_line_filler=enable_inter_line_filler,
+            inter_line_filler_margin=inter_line_filler_margin,
+            enable_ono_skip=enable_ono_skip,
+            ono_skip_token_penalty=ono_skip_token_penalty,
+            filler_frame_logp=filler_frame_logp,
+            enable_word_skip=enable_word_skip,
+            word_skip_token_penalty=word_skip_token_penalty,
+            clause_surfaces=sub_surfaces,
+            clause_speakers=sub_spk,
+            log_callback=log_callback,
+            enable_blank_separation=enable_blank_separation,
+            blank_sep_penalty=blank_sep_penalty,
+            sub_clause_indices=sub_indices,
+            frame_window=frame_window,
+            use_parallel_viterbi=use_parallel_viterbi,
+        )
+    except NoCTCPathError:
+        if frame_window is None:
+            raise
+        return {}
     grouped = _group_results_by_clause(sub_tokens, sub_res)
     out: Dict[int, List[Dict[str, Any]]] = {}
     for sub_i, glob_ci in enumerate(sub_indices):

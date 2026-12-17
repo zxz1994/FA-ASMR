@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Any, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -48,6 +48,16 @@ class TokenSpan:
     start: int
     end: int
     score: float
+
+
+@dataclass
+class _AlternativeSpan(TokenSpan):
+    """保留主读音的槽位数，另存胜出分支实际命中的音素及半开帧区间。"""
+    branch_phones: Tuple[Tuple[int, int, int], ...]
+
+
+class NoCTCPathError(ValueError):
+    """当前帧序列无法到达任何合法的 CTC 终态。"""
 
 
 def _n_pure_continuation_penalty(
@@ -414,6 +424,8 @@ def _decode_and_group_spans(
     flat_tokens = np.asarray([tok for line in targets for tok in line], dtype=np.int32)
     if flat_tokens.size == 0:
         return [[] for _ in targets], np.zeros(0, dtype=np.int32), 0.0, np.zeros(0, dtype=bool)
+    if em_np.shape[0] == 0:
+        raise NoCTCPathError("非空 CTC 目标没有可用音频帧")
 
     blank_cost = np.zeros(len(flat_tokens) + 1, dtype=np.float32)
     tok_intra_cost = np.zeros(len(flat_tokens), dtype=np.float32)
@@ -693,6 +705,8 @@ def _decode_and_group_spans(
     )
 
     path, final_score = _run_decoder(decoder, em_np, flat_tokens, decoder_kwargs)
+    if not np.isfinite(final_score) or final_score <= np.float32(-1.0e30):
+        raise NoCTCPathError(f"CTC 无可达终态（{len(em_np)} 帧，{len(flat_tokens)} 个主音素）")
 
     grouped_spans: List[List[TokenSpan]] = []
     token_cursor = 0
@@ -724,8 +738,7 @@ def _decode_and_group_spans(
         main_frames = None
         main_states = None
 
-    # 若备选读音分支胜出，将分支真实帧范围与声学得分等比例回映射到对应主 token 槽位
-    alt_tok_override: Dict[int, Tuple[int, int, float]] = {}
+    alt_tok_override: Dict[int, _AlternativeSpan] = {}
     if has_alt_visited:
         for cb in compiled_branches:
             s_lo = cb["s_lo"]
@@ -744,13 +757,24 @@ def _decode_and_group_spans(
             t_st = cb["tok_start"]
             t_en = cb["tok_end"]
             n_prim = t_en - t_st
-            span_len = max(1, f_en - f_st)
+            # 以状态而非标签分组，保留由 blank 隔开的同音素，不让 blank 参与声道评分。
+            cuts = np.flatnonzero(np.diff(path[nb_frames])) + 1
+            phones = tuple(
+                (int(frame_lbls[i]), int(nb_frames[i]), int(nb_frames[j - 1]) + 1)
+                for i, j in zip(np.r_[0, cuts], np.r_[cuts, len(nb_frames)])
+            )
+            n_alt = len(phones)
             for k in range(n_prim):
-                sk = f_st + (k * span_len) // n_prim
-                ek = f_st + ((k + 1) * span_len) // n_prim
-                if ek <= sk:
-                    ek = min(em_np.shape[0], sk + 1)
-                alt_tok_override[t_st + k] = (int(sk), int(ek), avg_sc)
+                chunk = phones[k * n_alt // n_prim:(k + 1) * n_alt // n_prim]
+                if n_alt >= n_prim:
+                    sk, ek = chunk[0][1], chunk[-1][2]
+                else:
+                    # 短读音仅为显示平分时间，真实音素只计一次。
+                    sk = f_st + k * (f_en - f_st) // n_prim
+                    ek = max(sk + 1, f_st + (k + 1) * (f_en - f_st) // n_prim)
+                alt_tok_override[t_st + k] = _AlternativeSpan(
+                    int(flat_tokens[t_st + k]), sk, ek, avg_sc, chunk
+                )
             hit_mask[t_st:t_en] = True
             if chosen_alts_out is not None and not cb["branch"].get("is_alias", False):
                 br_meta = cb["branch"]
@@ -769,8 +793,10 @@ def _decode_and_group_spans(
         for tok in line:
             state_idx = 2 * token_cursor + 1
             if token_cursor in alt_tok_override:
-                st, en, avg_score = alt_tok_override[token_cursor]
-            elif hit_mask[token_cursor]:
+                line_spans.append(alt_tok_override[token_cursor])
+                token_cursor += 1
+                continue
+            if hit_mask[token_cursor]:
                 st = int(lo[token_cursor])
                 en = int(hi[token_cursor])
                 avg_score = float(np.mean(em_np[st:en, tok]))
